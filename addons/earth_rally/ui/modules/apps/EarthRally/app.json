@@ -1,0 +1,18 @@
+{
+  "name": "Earth Rally",
+  "author": "Earth Rally",
+  "version": "0.1",
+  "description": "Choose and drive timed rally stages on BeamNG.Earth.",
+  "directive": "earthRally",
+  "domElement": "<earth-rally></earth-rally>",
+  "css": {
+    "top": "100px",
+    "left": "20px",
+    "width": "300px",
+    "height": "230px"
+  },
+  "types": ["ui.apps.categories.utility"],
+  "category": "BeamNG.Earth",
+  "isAuxiliary": false,
+  "interactive": "yes"
+}

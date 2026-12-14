@@ -1,0 +1,183 @@
+local dir = arg[0]:match('^(.*)[/\\]') or '.'
+package.path = dir .. '/../lua/ge/extensions/?.lua;' .. package.path
+local T = { passed = 0, failed = 0 }
+function T.check(ok, label)
+  if ok then T.passed = T.passed + 1 else T.failed = T.failed + 1; print('FAIL: ' .. label) end
+end
+local geometry = require('earthRally/stages')
+local sample = { stages = { {
+  name = 'Test', start = { lat = 0, lon = 0 },
+  checkpoints = { { lat = .0005, lon = 0, radius = 20 }, { lat = .001, lon = 0, radius = 20 } }
+} } }
+T.check(geometry.validate(sample) ~= nil, 'valid stage accepted')
+T.check(geometry.validate({ stages = {} }) == nil, 'empty stage list rejected')
+T.check(geometry.validate({ stages = { { name = 'Bad', start = { lat = 91, lon = 0 },
+  checkpoints = { { lat = 0, lon = 0 } } } } }) == nil, 'bad coordinates rejected')
+T.check(geometry.validate({ stages = { { name = 'Bad', start = { lat = 0, lon = 0 },
+  checkpoints = { { lat = 0, lon = 0, radius = 0 } } } } }) == nil, 'bad radius rejected')
+local many = {}
+for i = 1, 12 do many[i] = { lat = 0, lon = i } end
+T.check(geometry.validate({ stages = { { name = 'Bad', start = { lat = 0, lon = 0 },
+  checkpoints = many } } }) == nil, 'too many checkpoints rejected')
+local hit = geometry.entry({ lat = -.001, lon = 0 }, { lat = .001, lon = 0 }, { lat = 0, lon = 0, radius = 20 })
+T.check(hit and hit > .4 and hit < .5, 'fast segment enters circle')
+T.check(not geometry.entry({ lat = -.001, lon = .001 }, { lat = .001, lon = .001 },
+  { lat = 0, lon = 0, radius = 20 }), 'segment missing circle ignored')
+T.check(geometry.distance({ lat = 0, lon = 179.9999 }, { lat = 0, lon = -179.9999 }) < 25,
+  'distance handles antimeridian')
+
+local pos = { lat = 0, lon = 0, speed = 0, camera = false }
+local connected, ready, rebasing, routeVersion = true, true, false, 0
+local destination, waypoints, actions = nil, {}, {}
+local car = { getID = function() return 7 end }
+local releaseFails = false
+local markerLines, markerFirst = 0, nil
+function vec3(x, y, z) return { x = x, y = y, z = z } end
+function ColorF(r, g, b, a) return { r, g, b, a } end
+debugDrawer = { drawLineInstance = function(_, a)
+  markerLines = markerLines + 1
+  if not markerFirst then markerFirst = a end
+end }
+function getPlayerVehicle() return car end
+function getObjectByID(id) if id == 7 then return car end end
+local savedScores
+FS = { fileExists = function(_, path) return path == '/settings/earthRally-scores.json' and savedScores ~= nil end }
+function jsonReadFile(path) if path == '/settings/earthRally-scores.json' then return savedScores end return sample end
+function jsonWriteFile(_, data) savedScores = data; return true end
+core_vehicleBridge = { executeAction = function(_, action, value)
+  actions[#actions + 1] = { action, value }
+  if value == false and releaseFails then return false end
+end }
+beamngEarth_api = {
+  version = function() return 1, 13 end,
+  has = function() return true end,
+  ready = function() return ready end,
+  inWorld = function() return true end,
+  connected = function() return connected end,
+  rebasing = function() return rebasing end,
+  pose = function() return { lat = pos.lat, lon = pos.lon, speed = pos.speed, camera = pos.camera,
+    alt = 0, anchorLat = 0, anchorLon = 0 } end,
+  toGame = function() return 0, 0, 0 end,
+  groundHeight = function() return 0 end,
+  teleport = function() return true end,
+  gpsSetRoute = function(points)
+    destination, waypoints = points[#points], {}
+    for i = 1, #points - 1 do waypoints[i] = points[i] end
+    return true
+  end,
+  gps = function() return destination and { lat = destination.lat, lon = destination.lon,
+    routeVersion = routeVersion, waypoints = waypoints } end,
+}
+local rally = require('earthRally/main')
+rally.onExtensionLoaded()
+T.check(rally.status().state == 'idle' and #rally.status().stages == 1, 'loads stages')
+T.check(rally.teleport() and rally.status().state == 'teleporting', 'starts teleport')
+rally.onUpdate(1, 1)
+T.check(rally.status().state == 'teleporting', 'waits for teleport event')
+rally.onBeamNGEarthTeleported()
+rally.onUpdate(1, 1)
+T.check(rally.status().state == 'ready' and destination.lat == .001, 'submits route after teleport')
+rally.onUpdate(0, 0)
+T.check(markerLines == 48, 'shows start ring when stage is ready')
+T.check(markerFirst and math.abs(markerFirst.x - 30) < 1e-8, 'start marker has a 30 m radius')
+T.check(not rally.start(), 'cannot start before route planning')
+routeVersion = 1
+local savedWaypoint = waypoints[1]
+waypoints = {}
+T.check(not rally.start(), 'cannot start after route waypoints change')
+waypoints = { savedWaypoint }
+pos.lat = 61 / 111195
+T.check(not rally.start(), 'cannot start outside the 60 m start radius')
+pos.lat = 59 / 111195
+T.check(rally.start() and actions[#actions][2] == true, 'can start within 60 m even outside the marker')
+pos.lat = 0
+rally.onUpdate(3, 0)
+T.check(rally.status().countdown == 3, 'countdown pauses with simulation')
+rally.onUpdate(3, 3)
+T.check(rally.status().state == 'running' and actions[#actions][2] == false, 'go releases car')
+local previousLines = markerLines
+rally.onUpdate(0, 0)
+T.check(markerLines == previousLines, 'hides start ring while running')
+pos.lat, pos.speed = .0007, 100
+rally.onUpdate(1, 1)
+T.check(rally.status().nextCheckpoint == 2, 'crosses first checkpoint')
+rally.onUpdate(2, 0)
+T.check(rally.status().elapsed == 1, 'timer pauses with simulation')
+pos.lat = .0012
+rally.onUpdate(1, 1)
+T.check(rally.status().state == 'finished' and rally.status().elapsed > 1 and rally.status().elapsed < 2,
+  'finish crossing interpolates time')
+local firstBest = rally.status().bestTime
+T.check(firstBest == rally.status().elapsed and savedScores ~= nil, 'first completed run saves personal best')
+
+pos.lat, pos.speed = 0, 0
+T.check(rally.start(), 'can start a comparison run')
+rally.onUpdate(3, 3)
+pos.lat, pos.speed = .0007, 100
+rally.onUpdate(2, 2)
+T.check(rally.status().splitIndex == 1 and rally.status().splitDelta > 0, 'slower checkpoint shows positive split')
+pos.lat = .0012
+rally.onUpdate(2, 2)
+T.check(rally.status().state == 'finished' and rally.status().bestTime == firstBest
+  and rally.status().splitIndex == 2 and rally.status().splitDelta > 0, 'slower finish keeps personal best')
+
+pos.lat, pos.speed = 0, 0
+T.check(rally.start(), 'can start a penalty run')
+rally.onUpdate(3, 3)
+pos.lat = .0005
+rally.onUpdate(.1, .1)
+T.check(rally.status().state == 'running' and rally.status().penalty == 30
+  and rally.status().nextCheckpoint == 1 and rally.status().elapsed > 30, 'jump adds penalty without checkpoint')
+rally.onUpdate(.1, .1)
+T.check(rally.status().nextCheckpoint == 1, 'landing inside checkpoint does not count')
+pos.lat, pos.speed = .0001, 100
+rally.onUpdate(1, 1)
+T.check(rally.status().nextCheckpoint == 1, 'leaving the checkpoint does not count')
+pos.lat = .0007
+rally.onUpdate(1, 1)
+T.check(rally.status().nextCheckpoint == 2 and rally.status().splitDelta > 30,
+  're-entering counts checkpoint with penalty in split')
+pos.lat = .0012
+rally.onUpdate(1, 1)
+T.check(rally.status().state == 'finished' and rally.status().bestTime == firstBest,
+  'penalized finish does not replace faster best')
+
+pos.lat, pos.speed = 0, 0
+T.check(rally.start(), 'can retry at start')
+rally.onVehicleSwitched(7, 8)
+T.check(rally.status().state == 'idle' and actions[#actions][2] == false, 'switch cancels and releases')
+T.check(rally.teleport(), 'can teleport again')
+rally.onBeamNGEarthTeleported()
+rally.onUpdate(1, 1)
+T.check(rally.start(), 'can start again')
+rally.onUpdate(3, 3)
+rebasing = true
+rally.onUpdate(.1, .1)
+rebasing = false
+rally.onBeamNGEarthRebased({ purpose = 'rebase' })
+T.check(rally.status().state == 'running' and math.abs(rally.status().elapsed - .1) < .001,
+  'rebase preserves run and simulation time')
+connected = false
+rally.onUpdate(1, 1)
+T.check(rally.status().state == 'idle', 'disconnect cancels')
+connected = true
+pos.lat, pos.speed = 0, 0
+T.check(rally.teleport(), 'teleport after disconnect')
+rally.onBeamNGEarthTeleported()
+rally.onUpdate(1, 1)
+T.check(rally.start(), 'start before release failure')
+releaseFails = true
+rally.onUpdate(3, 3)
+T.check(rally.status().state == 'idle' and rally.status().held, 'release failure is visible and retains hold')
+releaseFails = false
+T.check(rally.cancel() and not rally.status().held, 'cancel retries release')
+
+T.check(rally.teleport(), 'can retry teleport after release')
+rally.onUpdate(181, 1)
+T.check(rally.status().state == 'idle' and rally.status().message:find('did not load', 1, true),
+  'teleport timeout is reported')
+rally.onExtensionLoaded()
+T.check(rally.status().bestTime == firstBest, 'personal best is restored after extension reload')
+
+print(string.format('earth rally: %d passed, %d failed', T.passed, T.failed))
+os.exit(T.failed == 0 and 0 or 1)
