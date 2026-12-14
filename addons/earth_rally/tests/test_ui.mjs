@@ -1,0 +1,76 @@
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import vm from 'node:vm'
+
+const source = readFileSync(new URL('../ui/modules/apps/EarthRally/app.js', import.meta.url), 'utf8')
+let factory
+let handler
+let intervalCallback
+let cleared = false
+const calls = []
+let available = false
+let pendingPoll = null
+let deferPoll = false
+const snapshot = {
+  stages: ['Test stage', 'Second stage'], selected: 1, state: 'ready', message: 'Waiting', elapsed: 61.25,
+  countdown: 0, nextCheckpoint: 1, checkpointCount: 1, held: false, routeReady: true
+}
+const scope = {
+  $evalAsync(fn) { fn() },
+  $on(name, fn) { if (name === '$destroy') handler = fn }
+}
+const context = {
+  angular: { module() { return { directive(_, value) { factory = value[0] } } } },
+  bngApi: { engineLua(code, callback) {
+    calls.push(code)
+    if (code.includes('e.status()')) {
+      if (deferPoll) { pendingPoll = callback; deferPoll = false } else callback(available ? snapshot : null)
+    } else {
+      if (code.includes('e.select(2)')) snapshot.selected = 2
+      callback({ ok: true })
+    }
+  } },
+  setInterval(fn) { intervalCallback = fn; return 42 },
+  clearInterval(id) { cleared = id === 42 },
+  isFinite
+}
+vm.runInNewContext(source, context)
+factory().link(scope)
+assert.match(scope.error, /not loaded/)
+available = true
+intervalCallback()
+assert.equal(scope.error, '')
+assert.equal(scope.timer, '01:01.25')
+assert.equal(scope.formatDelta(-1.25), '-00:01.25')
+assert.equal(scope.formatDelta(30), '+00:30.00')
+assert.match(factory().template, /Personal best:/)
+assert.match(factory().template, /splitDelta/)
+assert.equal(scope.stages[0].name, 'Test stage')
+assert.match(scope.displayMessage(), /GPS route ready/)
+snapshot.stages = { 1: 'Test stage', 2: 'Second stage' }
+intervalCallback()
+assert.equal(scope.stages[0].name, 'Test stage')
+scope.toggleStages()
+assert.equal(scope.stageMenuOpen, true)
+const existingStages = scope.stages
+intervalCallback()
+assert.equal(scope.stageMenuOpen, true)
+assert.equal(scope.stages, existingStages)
+deferPoll = true
+intervalCallback()
+scope.selectStage(2)
+assert.equal(scope.stageMenuOpen, false)
+assert.ok(calls.some(code => code.includes('e.select(2)')))
+pendingPoll({ ...snapshot, selected: 1 })
+intervalCallback()
+assert.equal(scope.selected, 2)
+assert.equal(scope.selectedStageName(), 'Second stage')
+scope.action('start')
+assert.ok(calls.some(code => code.includes('e.start()')))
+scope.action('start();evil')
+assert.ok(!calls.some(code => code.includes('evil')))
+scope.selectStage(99)
+assert.ok(!calls.some(code => code.includes('e.select(99)')))
+handler()
+assert.equal(cleared, true)
+console.log('earth rally UI: passed')

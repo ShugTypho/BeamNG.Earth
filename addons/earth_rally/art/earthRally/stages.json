@@ -1,0 +1,38 @@
+{
+  "stages": [
+    {
+      "name": "Baltimore - example",
+      "start": { "lat": 39.286482, "lon": -76.609838 },
+      "checkpoints": [
+        { "name": "Midpoint", "lat": 39.286057, "lon": -76.600319, "radius": 20 },
+        { "name": "Finish", "lat": 39.285997, "lon": -76.590101, "radius": 20 }
+      ]
+    },
+    {
+      "name": "Angeles Crest",
+      "start": { "lat": 34.22361, "lon": -118.18946 },
+      "checkpoints": [
+        { "name": "Midpoint", "lat": 34.27019, "lon": -118.15350, "radius": 20 },
+        { "name": "Finish", "lat": 34.32909, "lon": -118.11981, "radius": 20 }
+      ]
+    },
+    {
+      "name": "CA1",
+      "start": { "lat": 36.53693, "lon": -121.91168 },
+      "checkpoints": [
+        { "name": "Finish", "lat": 36.45169, "lon": -121.92586, "radius": 30 }
+      ]
+    },
+    {
+      "name": "Independence Pass",
+      "start": { "lat": 39.06745, "lon": -106.49956 },
+      "checkpoints": [
+        { "name": "Checkpoint 1", "lat": 39.078333498560916, "lon": -106.53034743714622, "radius": 20 },
+        { "name": "Checkpoint 2", "lat": 39.10099237191117, "lon": -106.54400796650579, "radius": 20 },
+        { "name": "Checkpoint 3", "lat": 39.10894876084286, "lon": -106.54738772692053, "radius": 20 },
+        { "name": "Checkpoint 4", "lat": 39.10070443289902, "lon": -106.56762018118694, "radius": 20 },
+        { "name": "Finish", "lat": 39.10858, "lon": -106.56399, "radius": 20 }
+      ]
+    }
+  ]
+}
