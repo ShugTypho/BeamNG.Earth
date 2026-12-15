@@ -1,0 +1,238 @@
+local dir = arg[0]:match('^(.*)[/\\]') or '.'
+package.path = dir .. '/../lua/ge/extensions/?.lua;' .. package.path
+local T = { passed = 0, failed = 0 }
+function T.check(ok, label)
+  if ok then T.passed = T.passed + 1 else T.failed = T.failed + 1; print('FAIL: ' .. label) end
+end
+local M_PER_DEG = 6371000 * math.pi / 180
+
+local rival = require('earthRally/rival')
+local track = rival.track({ { lat = 0, lon = 0 }, { lat = 0, lon = 0 }, { lat = .01, lon = 0 }, { lat = .01, lon = .01 } })
+T.check(track and #track.pts == 3, 'track drops duplicate points')
+T.check(rival.track({ { lat = 0, lon = 0 } }) == nil, 'single point is not a track')
+T.check(#rival.track({ { 0, 0 }, { .001, 0 } }).pts == 2, 'accepts the API\'s {lat, lon} pairs')
+local s, i, d = rival.progress(track, { lat = .005, lon = .00001 })
+T.check(math.abs(s - .005 * M_PER_DEG) < 1 and i == 1 and d < 2, 'progress projects onto the route')
+s = rival.progress(track, { lat = .005, lon = 0 }, 2)
+T.check(math.abs(s - .005 * M_PER_DEG) < 1, 'stale hint falls back to a full search')
+local pt = rival.pointAt(track, .005 * M_PER_DEG)
+T.check(math.abs(pt.lat - .005) < 1e-6 and math.abs(pt.lon) < 1e-9, 'pointAt interpolates')
+T.check(rival.pointAt(track, 1e9).lon == .01, 'pointAt clamps to the end')
+
+T.check(rival.paceSpeed(100, 30) == nil, 'no speed cap below pace threshold')
+local midCap = rival.paceSpeed(150, 30)
+T.check(midCap and midCap > 25.5 and midCap < 50, 'speed cap tapers between pace start and full')
+T.check(math.abs(rival.paceSpeed(180, 30) - 25.5) < 1e-6, 'speed cap matches 85% of player speed at full pace')
+T.check(rival.paceSpeed(200, 0) == rival.PACE_MIN_SPEED, 'speed cap respects minimum rolling speed')
+
+local sample = { stages = { {
+  name = 'Race', start = { lat = 0, lon = 0 },
+  checkpoints = { { lat = .005, lon = 0, radius = 20 }, { lat = .01, lon = 0, radius = 20 } }
+} } }
+local pos = { lat = 0, speed = 0 }
+local actions, spawned, deleted, commands, placed = {}, nil, false, {}, nil
+local queries = 0
+local kicked, rivalSpeed, rivalUp = nil, 30, 1
+local rivalPos = { x = 0, y = -6, z = 0 }
+local ids = { player = 7, rival = 9 }
+local function mapVec(x, y, z) return { x = x, y = y, z = z } end
+vec3 = mapVec
+quatFromDir = function() return { x = 0, y = 0, z = 0, w = 1 } end
+local car = { getID = function() return ids.player end, JBeam = 'sunburst', partConfig = 'cfg',
+  getPosition = function() return mapVec(0, pos.lat * M_PER_DEG, 0) end }
+local other = { getID = function() return ids.rival end,
+  getPosition = function() return rivalPos end,
+  queueLuaCommand = function(_, text) commands[#commands + 1] = text end,
+  setPositionRotation = function(_, x, y) placed = { x = x, y = y }; rivalPos = mapVec(x, y, 0) end,
+  applyClusterVelocityScaleAdd = function(_, _, _, vx, vy) kicked = { x = vx, y = vy } end,
+  getVelocity = function() return mapVec(0, rivalSpeed, 0) end,
+  getDirectionVectorUp = function() return mapVec(0, 0, rivalUp) end,
+  delete = function() deleted = true end }
+spawn = { safeTeleport = function(_, p) placed = { x = p.x, y = p.y }; rivalPos = mapVec(p.x, p.y, 0); return true end }
+core_vehicles = { spawnNewVehicle = function(model, options)
+  spawned = { model = model, options = options }
+  deleted = false
+  return other
+end }
+function getPlayerVehicle() return car end
+function getObjectByID(id)
+  if id == ids.player then return car end
+  if id == ids.rival and not deleted then return other end
+end
+core_vehicleBridge = { executeAction = function(v, action, value)
+  actions[#actions + 1] = { v == car and 'player' or 'rival', action, value }
+end }
+map = {
+  nodes = {},
+  findClosestRoad = function(p)
+    queries = queries + 1
+    map.nodes['N' .. queries] = { pos = p }
+    return 'N' .. queries
+  end,
+  getMap = function() return { nodes = map.nodes } end
+}
+local savedScores
+FS = { fileExists = function() return false end }
+function jsonReadFile(path) if path == '/settings/earthRally-scores.json' then return savedScores end return sample end
+function jsonWriteFile(_, data) savedScores = data; return true end
+local routeVersion, destination, waypoints, rebasing = 0, nil, {}, false
+beamngEarth_api = {
+  version = function() return 1, 13 end, has = function() return true end,
+  ready = function() return true end, inWorld = function() return true end,
+  connected = function() return true end, rebasing = function() return rebasing end,
+  pose = function() return { lat = pos.lat, lon = 0, speed = pos.speed, camera = false } end,
+  toGame = function(lat, lon) return lon * M_PER_DEG, lat * M_PER_DEG, 0 end,
+  toGeo = function(x, y) return y / M_PER_DEG, x / M_PER_DEG, 0 end,
+  groundHeight = function() return 0 end,
+  teleport = function() return true end,
+  gpsRoute = function() return { points = { { 0, 0 }, { .01, 0 } } } end,
+  gpsSetRoute = function(points)
+    destination, waypoints = points[#points], {}
+    for n = 1, #points - 1 do waypoints[n] = points[n] end
+    return true
+  end,
+  gps = function() return destination and { lat = destination.lat, lon = destination.lon,
+    routeVersion = routeVersion, waypoints = waypoints } end,
+}
+local rally = require('earthRally/main')
+rally.onExtensionLoaded()
+rally.teleport()
+rally.onBeamNGEarthTeleported()
+rally.onUpdate(1, 1)
+routeVersion = 1
+T.check(rally.status().state == 'ready' and rally.status().race == nil, 'normal flow has no race')
+
+T.check(rally.race(), 'race starts at the stage start')
+T.check(spawned.model == 'sunburst' and spawned.options.config == 'cfg' and spawned.options.autoEnterVehicle == false,
+  'rival is the player\'s car and does not take control')
+T.check(spawned.options.pos.y > 7 and spawned.options.pos.y < 9, 'rival spawns just ahead of the player on the route')
+T.check(rally.status().race.active and rally.status().state == 'countdown', 'race counts down')
+rally.onUpdate(0.2, 3)
+T.check(rally.status().countdown == 3, 'countdown waits until the rival is placed')
+rally.onUpdate(1, 1)
+T.check(actions[#actions][1] == 'rival' and actions[#actions][3] == true, 'rival is held after it settles')
+rally.onUpdate(1, 1)
+rally.onUpdate(3, 3)
+T.check(rally.status().state == 'running' and actions[#actions][1] == 'rival' and actions[#actions][3] == false
+  and actions[#actions - 1][1] == 'player' and actions[#actions - 1][3] == false, 'both cars are released at go')
+
+rivalPos = mapVec(0, 100, 0)
+rally.onUpdate(1, 1)
+T.check(commands[#commands]:find('driveUsingPath', 1, true) and commands[#commands]:find('"N1","N2"', 1, true),
+  'rival is sent a chain of road nodes ahead')
+T.check(commands[#commands]:find("avoidCars='off'", 1, true), 'rival does not back off behind the player')
+T.check(not commands[#commands]:find('wpSpeeds=', 1, true) and commands[#commands]:find('ai.setRacing(true)', 1, true),
+  'rival enables racing mode and omits wpSpeeds on mid-stage chains')
+T.check(commands[#commands]:find("routeSpeedMode='limit', routeSpeed=200.00", 1, true),
+  'unrestricted pace uses explicit limit mode with high ceiling')
+T.check(commands[#commands]:find('elseif true or', 1, true), 'initial steer forces path start')
+T.check(rival.CHAIN_COUNT == 16 and queries == 16 and math.abs(map.nodes.N16.pos.y - (100 + 16 * rival.CHAIN_STEP_M)) < 2,
+  'the chain spans the route ahead')
+local prevQueries = queries
+rivalPos = mapVec(0, 120, 0)
+rally.onUpdate(1, 1)
+T.check(queries == prevQueries, 'the chain is not re-queried while it is long enough')
+T.check(commands[#commands]:find('elseif false or', 1, true), 'heartbeat checks AI mode without forcing a restart')
+rivalPos = mapVec(0, 100, 0)
+rally.onUpdate(1, 1)
+T.check(math.abs(rally.status().race.gap - 100) < 1, 'gap is measured along the route')
+
+rally.onBeamNGEarthContentChanged({ kinds = { graph = true } })
+rally.onUpdate(1, 1)
+T.check(queries > prevQueries and commands[#commands]:find('elseif true or', 1, true),
+  'navgraph reload invalidates the chain and replans')
+
+rivalPos = mapVec(0, 160, 0)
+pos.speed = 25
+rally.onUpdate(0.5, 0.5)
+T.check(not rally.status().race.holding and commands[#commands]:find("setSpeedMode('limit')", 1, true),
+  'rival smoothly caps speed when moderately ahead instead of stopping')
+
+rivalPos = mapVec(0, 600, 0)
+rally.onUpdate(1, 1)
+T.check(rally.status().race.checkpoints == 1, 'rival crossing is counted')
+T.check(rally.status().race.holding and commands[#commands]:find('stop', 1, true), 'rival waits when past the safety hold limit')
+
+rebasing = true
+rally.onUpdate(1, 0.1)
+rebasing = false
+rally.onBeamNGEarthRebased({ purpose = 'rebase' })
+
+pos.lat, pos.speed = .0025, 100
+rally.onUpdate(1, 1)
+pos.lat = .0045
+rally.onUpdate(1, 1)
+pos.lat = .0051
+rally.onUpdate(1, 1)
+T.check(rally.status().nextCheckpoint == 2 and rally.status().race.delta and rally.status().race.delta > 0,
+  'checkpoint shows the gap to the rival')
+
+rivalPos = mapVec(0, 0, 0)
+pos.lat = .0075
+rally.onUpdate(1, 1)
+T.check(placed and placed.y > .0075 * M_PER_DEG - 60 and placed.y < .0075 * M_PER_DEG,
+  'a rival left far behind is put back on the route behind the player')
+
+placed = nil
+kicked = nil
+local cmdsAfterRespawn = #commands
+rivalPos = mapVec(0, .0075 * M_PER_DEG - 10, 0)
+rally.onUpdate(0.4, 0.4)
+T.check(kicked == nil and #commands == cmdsAfterRespawn,
+  'no launch or AI command is sent while the respawn reset settles')
+rally.onUpdate(0.6, 0.6)
+T.check(kicked and math.abs(kicked.y - rival.RESPAWN_MAX_SPEED) < 1,
+  'respawned rival launches along the route at capped speed after settling')
+T.check(commands[cmdsAfterRespawn + 1] == 'mapmgr.requestMap()' and commands[#commands]:find('driveUsingPath', 1, true),
+  'after respawn settles, rival refreshes the map and steers')
+rivalUp = -1
+for _ = 1, 3 do rally.onUpdate(1, 1) end
+T.check(placed == nil, 'no respawn while the grace period runs')
+for _ = 1, 8 do rally.onUpdate(1, 1) end
+T.check(placed ~= nil, 'a flipped rival is put back on the route')
+rivalUp = 1
+rally.onUpdate(1, 1) -- finish respawn settle before aggression test
+
+T.check(rally.setAggression(0.5) and rally.status().aggression == 0.5, 'aggression is tunable')
+T.check(commands[#commands] == 'ai.setAggression(0.50)', 'aggression applies to the running rival')
+rally.setAggression(5)
+T.check(rally.status().aggression == 1.5, 'aggression is clamped')
+T.check(not rally.setAggression('x'), 'invalid aggression is rejected')
+T.check(rally.status().avoidCars == false, 'avoidCars defaults to off')
+T.check(rally.setAvoidCars(true) and rally.status().avoidCars == true, 'avoidCars is toggleable')
+T.check(commands[#commands]:find("ai.setAvoidCars('on')", 1, true), 'avoidCars applies to the running rival')
+T.check(not rally.setAvoidCars('yes'), 'invalid avoidCars is rejected')
+rally.setAvoidCars(false)
+T.check(rally.status().racing == true, 'race mode defaults to on')
+T.check(rally.setRacing(false) and rally.status().racing == false, 'race mode is toggleable')
+T.check(commands[#commands]:find('ai.setRacing(false)', 1, true), 'race mode applies to the running rival')
+T.check(not rally.setRacing('no'), 'invalid race mode is rejected')
+rally.setRacing(true)
+
+pos.lat = .0095
+rally.onUpdate(1, 1)
+pos.lat = .0102
+rally.onUpdate(1, 1)
+local status = rally.status()
+T.check(status.state == 'finished' and not status.race.active and status.race.result:find('You won', 1, true),
+  'finishing first wins the race')
+T.check(deleted, 'rival is removed after the race')
+
+pos.lat, pos.speed = 0, 0
+T.check(rally.race(), 'race can be restarted')
+rally.cancel()
+T.check(deleted and rally.status().race == nil and actions[#actions][1] == 'player', 'cancel removes the rival')
+rally.teleport()
+rally.onBeamNGEarthTeleported()
+rally.onUpdate(1, 1)
+T.check(rally.start() and rally.status().race == nil, 'normal start has no rival')
+rally.cancel()
+rally.teleport()
+rally.onBeamNGEarthTeleported()
+rally.onUpdate(1, 1)
+T.check(rally.race(), 'race starts before unload check')
+rally.onExtensionUnloaded()
+T.check(deleted and rally.status().race == nil, 'extension unload removes the rival')
+
+print(string.format('earth rally rival: %d passed, %d failed', T.passed, T.failed))
+os.exit(T.failed == 0 and 0 or 1)
