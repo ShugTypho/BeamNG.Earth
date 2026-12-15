@@ -2,6 +2,8 @@ local M = {}
 local stages = require('earthRally/stages')
 local startzone = require('earthRally/startzone').new()
 local scores = require('earthRally/scores').new()
+local rivalLib = require('earthRally/rival')
+local rival = rivalLib.new()
 local STAGE_FILE = '/art/earthRally/stages.json'
 local COUNTDOWN = 3
 local TELEPORT_TIMEOUT = 180
@@ -15,6 +17,8 @@ local teleportTime, teleportDone, heldId, runVehicle
 local markerWarning
 local penalty, splits, runBest, splitDelta, splitIndex, blockedCheckpoint = 0, {}, nil, nil, nil, false
 local scoreWarning
+local RIVAL_TIMEOUT = 20
+local raceMode, raceResult, rivalDelta, rivalWait, rivalNote = false, nil, nil, 0, nil
 
 local function warnScore(why)
   scoreWarning = why
@@ -23,6 +27,7 @@ end
 
 local function resetResult()
   penalty, splits, runBest, splitDelta, splitIndex, blockedCheckpoint = 0, {}, nil, nil, nil, false
+  raceResult, rivalDelta, rivalNote = nil, nil, nil
 end
 
 local function api()
@@ -52,6 +57,8 @@ local function release()
 end
 
 local function cancel(reason)
+  rival.despawn()
+  raceMode = false
   local ok, why = release()
   previous, teleportDone, teleportTime, runVehicle = nil, nil, nil, nil
   state = 'idle'
@@ -136,7 +143,7 @@ function M.teleport()
   return true
 end
 
-function M.start()
+local function begin(withRival)
   if state ~= 'ready' and state ~= 'finished' then return false, 'Teleport to the stage start first.' end
   local a, why = api()
   if not a then return false, why end
@@ -157,9 +164,30 @@ function M.start()
   countdown, elapsed, nextCheckpoint, previous = COUNTDOWN, 0, 1, nil
   resetResult()
   runBest = scores.best(stage)
-  state, message = 'countdown', 'Get ready.'
+  raceMode, rivalWait = false, 0
+  if withRival then
+    local route = a.gpsRoute and a.gpsRoute()
+    local track = route and rivalLib.track(route.points)
+    local spawned
+    if not track then
+      spawned, why = false, 'The route geometry is not ready yet. Wait for the GPS route and try again.'
+    else
+      spawned, why = rival.spawn(a, v, stage, track, p)
+    end
+    if not spawned then
+      release()
+      runVehicle = nil
+      return false, why
+    end
+    raceMode = true
+  end
+  state = 'countdown'
+  message = withRival and 'Placing the rival...' or 'Get ready.'
   return true
 end
+
+function M.start() return begin(false) end
+function M.race() return begin(true) end
 
 function M.cancel() return cancel('Stage cancelled.') end
 
@@ -174,7 +202,19 @@ function M.status()
     checkpointCount = stage and #stage.checkpoints or 0, held = heldId ~= nil,
     routeReady = stage ~= nil and a ~= nil and routeReady(stage, a) or false, markerWarning = markerWarning,
     penalty = penalty, bestTime = best and best.time or nil, splitDelta = splitDelta, splitIndex = splitIndex,
-    scoreWarning = scoreWarning }
+    scoreWarning = scoreWarning, race = M.raceStatus(), aggression = rival.status().aggression,
+    avoidCars = rival.status().avoidCars, racing = rival.status().racing }
+end
+
+function M.setAggression(value) return rival.setAggression(value) end
+function M.setAvoidCars(value) return rival.setAvoidCars(value) end
+function M.setRacing(value) return rival.setRacing(value) end
+
+function M.raceStatus()
+  if not raceMode and not raceResult then return nil end
+  local r = rival.status()
+  return { active = raceMode, state = r.state, checkpoints = r.checkpoints, gap = r.gap, holding = r.holding,
+    finishTime = r.finishTime, delta = rivalDelta, result = raceResult, note = rivalNote }
 end
 
 function M.onBeamNGEarthTeleported()
@@ -187,9 +227,14 @@ end
 
 function M.onBeamNGEarthRebased(info)
   previous = nil
+  rival.rebased()
   if info and info.purpose == 'teleport' and (state == 'countdown' or state == 'running') then
     cancel('Stage cancelled: vehicle teleported.')
   end
+end
+
+function M.onBeamNGEarthContentChanged(info)
+  if info and info.kinds and info.kinds.graph then rival.graphChanged() end
 end
 
 function M.onVehicleSwitched(oldId, newId)
@@ -251,12 +296,28 @@ function M.onUpdate(dtReal, dtSim)
     return
   end
   if state == 'countdown' then
+    if raceMode and not rival.isReady() then
+      local okR, whyR = rival.update(a, dtReal, dtSim, nil, 0)
+      rivalWait = rivalWait + math.max(0, dtReal or 0)
+      if not okR then cancel('Stage cancelled: ' .. whyR) return end
+      if rivalWait > RIVAL_TIMEOUT then cancel('Stage cancelled: the rival did not load.') return end
+      return
+    end
     countdown = math.max(0, countdown - dtSim)
     if countdown == 0 then
       local p = a.pose()
       if not p or p.camera then cancel('Stage cancelled: vehicle position unavailable.') return end
       local ok, why = release()
-      if not ok then state, message = 'idle', why .. ' Press Cancel to retry.' return end
+      if not ok then
+        rival.despawn()
+        raceMode = false
+        state, message = 'idle', why .. ' Press Cancel to retry.'
+        return
+      end
+      if raceMode then
+        local okR, whyR = rival.go()
+        if not okR then cancel('Stage cancelled: ' .. whyR) return end
+      end
       state, message, elapsed, previous = 'running', 'Go!', 0, p
     end
     return
@@ -265,6 +326,10 @@ function M.onUpdate(dtReal, dtSim)
   if not p or p.camera then cancel('Stage cancelled: vehicle position unavailable.') return end
   local beforeTime = elapsed
   elapsed = elapsed + dtSim
+  if raceMode then
+    local okR, whyR = rival.update(a, dtReal, dtSim, p, beforeTime)
+    if not okR then rivalNote = whyR end
+  end
   if previous then
     local travel = stages.distance(previous, p)
     local limit = math.max(20, math.max(previous.speed or 0, p.speed or 0) * dtSim * 3 + 10)
@@ -291,9 +356,25 @@ function M.onUpdate(dtReal, dtSim)
       splits[nextCheckpoint] = splitTime
       splitIndex = nextCheckpoint
       splitDelta = runBest and runBest.splits[nextCheckpoint] and splitTime - runBest.splits[nextCheckpoint] or nil
+      if raceMode then
+        local rivalSplit = rival.status().splits[nextCheckpoint]
+        rivalDelta = rivalSplit and splitTime - rivalSplit or nil
+      end
       nextCheckpoint = nextCheckpoint + 1
       if nextCheckpoint > #checkpoints then
         elapsed, state, message, previous = beforeTime + dtSim * hit, 'finished', 'Stage finished!', nil
+        if raceMode then
+          local rs = rival.status()
+          if rs.finishTime then
+            local diff = splitTime - rs.finishTime
+            raceResult = diff < 0 and string.format('You beat the rival by %.2f s.', -diff)
+              or string.format('The rival won by %.2f s.', diff)
+          else
+            raceResult = 'You won: the rival had not finished.'
+          end
+          rival.despawn()
+          raceMode = false
+        end
         local ok, why, newBest = scores.record(list[selected], splitTime, splits)
         if not ok then
           warnScore(why)
@@ -316,6 +397,9 @@ function M.onExtensionLoaded()
   M.reload()
 end
 function M.onExtensionUnloaded()
+  rival.despawn()
+  startzone.clear()
+  raceMode = false
   local ok, why = release()
   if not ok and log then log('E', 'earthRally', why) end
 end

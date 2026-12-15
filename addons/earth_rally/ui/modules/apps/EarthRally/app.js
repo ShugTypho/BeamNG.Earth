@@ -19,12 +19,28 @@ angular.module('beamng.apps')
           '{{ data.splitDelta == null ? "--" : formatDelta(data.splitDelta) }}</div>' +
         '<div ng-if="data.state === \'countdown\'">Starting in {{ data.countdown }}</div>' +
         '<div ng-if="data.state === \'running\'">Checkpoint {{ data.nextCheckpoint }} / {{ data.checkpointCount }}</div>' +
+        '<div ng-if="data.race.active && data.race.state === \'racing\'">Rival: ' +
+          '{{ data.race.holding ? "waiting for you" : formatGap(data.race.gap) }} &middot; ' +
+          'checkpoint {{ data.race.checkpoints }} / {{ data.checkpointCount }}</div>' +
+        '<div ng-if="data.race.active && data.race.state === \'finished\'">Rival finished: {{ formatTime(data.race.finishTime) }}</div>' +
+        '<div ng-if="data.race.active && data.race.delta != null">Checkpoint vs rival: {{ formatDelta(data.race.delta) }}</div>' +
+        '<div ng-if="data.race.result" style="font-weight:bold">{{ data.race.result }}</div>' +
+        '<div ng-if="data.race.note" style="color:#ffcb60">{{ data.race.note }}</div>' +
         '<div style="margin:5px 0;min-height:32px">{{ error || displayMessage() }}</div>' +
         '<div ng-if="data.markerWarning" style="color:#ffcb60">{{ data.markerWarning }}</div>' +
         '<div ng-if="data.scoreWarning" style="color:#ffcb60">{{ data.scoreWarning }}</div>' +
+        '<div>Rival aggression: <button ng-click="setAggression(-0.1)" ng-disabled="busy">-</button> ' +
+          '{{ (data.aggression != null ? data.aggression : 0.7) | number:1 }} ' +
+          '<button ng-click="setAggression(0.1)" ng-disabled="busy">+</button></div>' +
+        '<div>Avoid cars: <button ng-click="toggleAvoidCars()" ng-disabled="busy">' +
+          '{{ data.avoidCars ? \'On\' : \'Off\' }}</button></div>' +
+        '<div>Race mode: <button ng-click="toggleRacing()" ng-disabled="busy">' +
+          '{{ data.racing !== false ? \'On\' : \'Off\' }}</button></div>' +
         '<button ng-click="action(\'teleport\')" ng-disabled="busy || active || !stages.length">Teleport</button> ' +
         '<button ng-click="action(\'start\')" ng-disabled="busy || !data.routeReady || ' +
           '(data.state !== \'ready\' && data.state !== \'finished\')">Start</button> ' +
+        '<button ng-click="action(\'race\')" ng-disabled="busy || !data.routeReady || ' +
+          '(data.state !== \'ready\' && data.state !== \'finished\')">Race</button> ' +
         '<button ng-click="action(\'cancel\')" ng-disabled="busy || (!active && !data.held)">Cancel</button> ' +
         '<button ng-click="action(\'reload\')" ng-disabled="busy || active || data.held">Reload stages</button>' +
       '</div>',
@@ -49,6 +65,11 @@ angular.module('beamng.apps')
       scope.formatTime = time
       scope.formatDelta = function (seconds) {
         return (seconds < 0 ? '-' : '+') + time(Math.abs(seconds))
+      }
+      scope.formatGap = function (metres) {
+        if (metres == null) return '--'
+        var m = Math.round(Math.abs(metres))
+        return m < 5 ? 'level with you' : m + ' m ' + (metres > 0 ? 'ahead' : 'behind')
       }
       function poll() {
         if (polling || scope.busy) return
@@ -99,7 +120,18 @@ angular.module('beamng.apps')
         })
       }
       scope.action = function (method) {
-        if (['teleport', 'start', 'cancel', 'reload'].indexOf(method) !== -1) call(method)
+        if (['teleport', 'start', 'race', 'cancel', 'reload'].indexOf(method) !== -1) call(method)
+      }
+      scope.setAggression = function (step) {
+        var current = scope.data.aggression != null ? Number(scope.data.aggression) : 0.7
+        var next = Math.round((current + step) * 10) / 10
+        if (isFinite(next)) call('setAggression', Math.max(0.3, Math.min(1.5, next)))
+      }
+      scope.toggleAvoidCars = function () {
+        call('setAvoidCars', scope.data.avoidCars ? 'false' : 'true')
+      }
+      scope.toggleRacing = function () {
+        call('setRacing', scope.data.racing === false ? 'true' : 'false')
       }
       scope.selectedStageName = function () {
         var selected = scope.stages[Number(scope.selected) - 1]
