@@ -4,8 +4,7 @@
       "name": "Angeles Crest",
       "start": { "lat": 34.22361, "lon": -118.18946 },
       "checkpoints": [
-        { "name": "Midpoint", "lat": 34.27019, "lon": -118.15350, "radius": 20 },
-        { "name": "Finish", "lat": 34.32909, "lon": -118.11981, "radius": 20 }
+        { "name": "Finish", "lat": 34.27019, "lon": -118.15350, "radius": 20 }
       ]
     },
     {
@@ -35,6 +34,17 @@
         { "name": "Checkpoint 3", "lat": 28.539030713717644, "lon": -16.21921446471177, "radius": 20 },
         { "name": "Checkpoint 4", "lat": 28.5336184903041, "lon": -16.25392584486562, "radius": 20 },
         { "name": "Finish", "lat": 28.53138, "lon": -16.28023, "radius": 20 }
+      ]
+    },
+    {
+      "name": "A10",
+      "start": { "lat": 52.70134, "lon": 13.27333 },
+      "checkpoints": [
+        { "name": "Checkpoint 1", "lat": 52.70579643200399, "lon": 13.169320353240636, "radius": 20 },
+        { "name": "Checkpoint 2", "lat": 52.70493687715004, "lon": 13.063868348686867, "radius": 20 },
+        { "name": "Checkpoint 3", "lat": 52.677823109904345, "lon": 13.007151392683141, "radius": 20 },
+        { "name": "Checkpoint 4", "lat": 52.61700687504191, "lon": 12.97641069957129, "radius": 20 },
+        { "name": "Finish", "lat": 52.5566, "lon": 12.96041, "radius": 20 }
       ]
     }
   ]

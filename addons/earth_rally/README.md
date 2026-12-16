@@ -53,15 +53,19 @@ Go. Your timer, checkpoints, penalties and personal best work exactly as with **
 The HUD shows the rival's distance ahead or behind along the route, its checkpoint count, your time difference to it
 at each checkpoint it has already passed, and the result when you finish.
 
-The rival is driven by BeamNG's stock AI, without a speed limit and free to use either lane. It is sent a chain of
-sixteen road nodes 25 m apart along the planned GPS route, renewed when less than 200 m (or 6 s of travel) is left,
-with a 1 s recovery heartbeat in case a reset or road-graph reload drops the AI out of manual mode. Ground exists only
-in a block around the player, so the rival is kept within it: past 120 m ahead its speed is smoothly capped toward your
-pace, past 210 m ahead it stops until the gap drops under 200 m, and more than 350 m behind it is placed back on the
-route 30 m behind you, with the checkpoints it skipped counted as passed. If you finish
+The rival is driven by BeamNG's stock AI (`ai.driveUsingPath` with `ai.setRacing`), routed along Earth's streamed
+road graph using `map.getPath` up to 450 m ahead (with connected edge-walking and route sampling as fallbacks). A
+curvature-based exit speed on the tail waypoint prevents dead-end braking at the edge of the clipped graph, and
+`onVehicleMapmgrUpdate` plus a 1 s heartbeat re-sends the forward-trimmed path whenever Earth reloads the streamed
+graph. Ground exists only in a block around the player, so the rival combines lead-distance caps with `groundHeight`
+(`'terrain'` vs `'land'`) safety checks: it tapers its speed past 300 m ahead, holds past 400 m (or within 90 m of the
+block's forward edge) until back under 380 m with 120 m of terrain ahead, and respawns 30 m behind you if it leaves the
+back edge (or falls more than 350 m behind), with skipped checkpoints counted as passed. The HUD exposes
+aggression (`0.3–1.5`, default `1.0`), **Avoid cars**, **Race mode**, **Rubberband**, **Grip assist** (optional
+downforce and lateral-slip damping so stock AI stays planted on bumpy DEM roads), and **AI skill params**. If you finish
 before the rival, you win. The rival is removed when the race ends or is cancelled, and when the run is cancelled by a
-teleport, vehicle change or disconnect. Spawning, AI path following and rebases have only been tested against mocks,
-not yet in-game.
+teleport, vehicle change or disconnect. In-game testing has been run on Angeles Crest and CA1; rebases and some edge
+cases remain mock-tested only.
 
 ## Create stages
 

@@ -40,9 +40,9 @@ angular.module('beamng.apps')
         '<div>Rubberband: <button ng-click="toggleRubberBand()" ng-disabled="busy">' +
           '{{ data.rubberBand ? \'On\' : \'Off\' }}</button></div>' +
         '<div>Grip assist: <button ng-click="toggleGripAssist()" ng-disabled="busy">' +
-          '{{ data.gripAssist !== false ? \'On\' : \'Off\' }}</button></div>' +
+          '{{ data.gripAssist ? \'On\' : \'Off\' }}</button></div>' +
         '<div>AI skill params: <button ng-click="toggleAiParams()" ng-disabled="busy">' +
-          '{{ data.aiParams ? \'On\' : \'Off\' }}</button></div>' +
+          '{{ data.aiParams !== false ? \'On\' : \'Off\' }}</button></div>' +
         '<button ng-click="action(\'teleport\')" ng-disabled="busy || active || !stages.length">Teleport</button> ' +
         '<button ng-click="action(\'start\')" ng-disabled="busy || !data.routeReady || ' +
           '(data.state !== \'ready\' && data.state !== \'finished\')">Start</button> ' +
@@ -148,10 +148,10 @@ angular.module('beamng.apps')
         call('setRubberBand', scope.data.rubberBand ? 'false' : 'true')
       }
       scope.toggleGripAssist = function () {
-        call('setGripAssist', scope.data.gripAssist === false ? 'true' : 'false')
+        call('setGripAssist', scope.data.gripAssist ? 'false' : 'true')
       }
       scope.toggleAiParams = function () {
-        call('setAiParams', scope.data.aiParams ? 'false' : 'true')
+        call('setAiParams', scope.data.aiParams === false ? 'true' : 'false')
       }
       scope.selectedStageName = function () {
         var selected = scope.stages[Number(scope.selected) - 1]
