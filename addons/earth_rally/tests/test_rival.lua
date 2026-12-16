@@ -24,6 +24,8 @@ local midCap = rival.paceSpeed(150, 30)
 T.check(midCap and midCap > 25.5 and midCap < 50, 'speed cap tapers between pace start and full')
 T.check(math.abs(rival.paceSpeed(180, 30) - 25.5) < 1e-6, 'speed cap matches 85% of player speed at full pace')
 T.check(rival.paceSpeed(200, 0) == rival.PACE_MIN_SPEED, 'speed cap respects minimum rolling speed')
+T.check(rival.tailSpeed(track, 500) == rival.TAIL_SPEED_MAX, 'straight tail uses max exit speed')
+T.check(rival.tailSpeed(track, .01 * M_PER_DEG) < 20, 'sharp 90-degree corner tail clamps exit speed')
 
 local sample = { stages = { {
   name = 'Race', start = { lat = 0, lon = 0 },
@@ -120,11 +122,14 @@ rivalPos = mapVec(0, 100, 0)
 rally.onUpdate(1, 1)
 T.check(commands[#commands]:find('driveUsingPath', 1, true) and commands[#commands]:find('"N1","N2"', 1, true),
   'rival is sent a chain of road nodes ahead')
-T.check(commands[#commands]:find("avoidCars='off'", 1, true), 'rival does not back off behind the player')
-T.check(not commands[#commands]:find('wpSpeeds=', 1, true) and commands[#commands]:find('ai.setRacing(true)', 1, true),
-  'rival enables racing mode and omits wpSpeeds on mid-stage chains')
+T.check(commands[#commands]:find("avoidCars='on'", 1, true), 'rival defaults to avoidCars on')
+T.check(commands[#commands]:find('wpSpeeds={[wp[#wp]]=65.0}', 1, true) and commands[#commands]:find('ai.setRacing(true)', 1, true),
+  'rival enables racing mode and sets safe curvature tail speed')
 T.check(commands[#commands]:find("routeSpeedMode='limit', routeSpeed=200.00", 1, true),
   'unrestricted pace uses explicit limit mode with high ceiling')
+T.check(commands[#commands]:find('awarenessForceCoef=0.25', 1, true)
+  and not commands[#commands]:find('turnForceCoef=', 1, true),
+  'awarenessForceCoef is active while other AI skill parameters stay disabled')
 T.check(commands[#commands]:find('elseif true or', 1, true), 'initial steer forces path start')
 T.check(rival.CHAIN_COUNT == 16 and queries == 16 and math.abs(map.nodes.N16.pos.y - (100 + 16 * rival.CHAIN_STEP_M)) < 2,
   'the chain spans the route ahead')
@@ -139,13 +144,19 @@ T.check(math.abs(rally.status().race.gap - 100) < 1, 'gap is measured along the 
 
 rally.onBeamNGEarthContentChanged({ kinds = { graph = true } })
 rally.onUpdate(1, 1)
+T.check(queries == prevQueries and commands[#commands]:find('elseif false or', 1, true),
+  'navgraph update keeps the active chain when its tail node is still present')
+map.nodes = {}
+rally.onBeamNGEarthContentChanged({ kinds = { graph = true } })
+rally.onUpdate(1, 1)
 T.check(queries > prevQueries and commands[#commands]:find('elseif true or', 1, true),
-  'navgraph reload invalidates the chain and replans')
+  'navgraph reload invalidates the chain and replans when its tail node disappears')
 
 rivalPos = mapVec(0, 160, 0)
 pos.speed = 25
 rally.onUpdate(0.5, 0.5)
-T.check(not rally.status().race.holding and commands[#commands]:find("setSpeedMode('limit')", 1, true),
+T.check(not rally.status().race.holding and rally.status().race.speedCap ~= nil
+  and commands[#commands]:find("setSpeedMode('limit')", 1, true),
   'rival smoothly caps speed when moderately ahead instead of stopping')
 
 rivalPos = mapVec(0, 600, 0)
@@ -198,16 +209,30 @@ T.check(commands[#commands] == 'ai.setAggression(0.50)', 'aggression applies to 
 rally.setAggression(5)
 T.check(rally.status().aggression == 1.5, 'aggression is clamped')
 T.check(not rally.setAggression('x'), 'invalid aggression is rejected')
-T.check(rally.status().avoidCars == false, 'avoidCars defaults to off')
-T.check(rally.setAvoidCars(true) and rally.status().avoidCars == true, 'avoidCars is toggleable')
-T.check(commands[#commands]:find("ai.setAvoidCars('on')", 1, true), 'avoidCars applies to the running rival')
+T.check(rally.status().avoidCars == true, 'avoidCars defaults to on')
+T.check(rally.setAvoidCars(false) and rally.status().avoidCars == false, 'avoidCars is toggleable')
+T.check(commands[#commands]:find("ai.setAvoidCars('off')", 1, true), 'avoidCars applies to the running rival')
 T.check(not rally.setAvoidCars('yes'), 'invalid avoidCars is rejected')
-rally.setAvoidCars(false)
+rally.setAvoidCars(true)
 T.check(rally.status().racing == true, 'race mode defaults to on')
 T.check(rally.setRacing(false) and rally.status().racing == false, 'race mode is toggleable')
 T.check(commands[#commands]:find('ai.setRacing(false)', 1, true), 'race mode applies to the running rival')
 T.check(not rally.setRacing('no'), 'invalid race mode is rejected')
 rally.setRacing(true)
+T.check(rally.status().rubberBand == false, 'rubberBand defaults to off')
+T.check(rally.setRubberBand(true) and rally.status().rubberBand == true, 'rubberBand is toggleable')
+T.check(commands[#commands]:find("ai.setAggressionMode('rubberBand')", 1, true), 'rubberBand applies to the running rival')
+T.check(not rally.setRubberBand('yes'), 'invalid rubberBand is rejected')
+rally.setRubberBand(false)
+T.check(rally.status().gripAssist == true, 'gripAssist defaults to on')
+T.check(rally.setGripAssist(false) and rally.status().gripAssist == false, 'gripAssist is toggleable')
+T.check(not rally.setGripAssist('no'), 'invalid gripAssist is rejected')
+rally.setGripAssist(true)
+T.check(rally.status().aiParams == false, 'aiParams defaults to off')
+T.check(rally.setAiParams(true) and rally.status().aiParams == true, 'aiParams is toggleable')
+T.check(commands[#commands]:find('turnForceCoef=4.00', 1, true), 'aiParams applies to the running rival')
+T.check(not rally.setAiParams('yes'), 'invalid aiParams is rejected')
+rally.setAiParams(false)
 
 pos.lat = .0095
 rally.onUpdate(1, 1)

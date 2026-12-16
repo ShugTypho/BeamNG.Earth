@@ -20,8 +20,9 @@ angular.module('beamng.apps')
         '<div ng-if="data.state === \'countdown\'">Starting in {{ data.countdown }}</div>' +
         '<div ng-if="data.state === \'running\'">Checkpoint {{ data.nextCheckpoint }} / {{ data.checkpointCount }}</div>' +
         '<div ng-if="data.race.active && data.race.state === \'racing\'">Rival: ' +
-          '{{ data.race.holding ? "waiting for you" : formatGap(data.race.gap) }} &middot; ' +
-          'checkpoint {{ data.race.checkpoints }} / {{ data.checkpointCount }}</div>' +
+          '{{ data.race.holding ? "waiting for you" : formatGap(data.race.gap) }}' +
+          '<span ng-if="!data.race.holding && data.race.speedCap != null"> &middot; cap {{ formatSpeed(data.race.speedCap) }}</span>' +
+          ' &middot; checkpoint {{ data.race.checkpoints }} / {{ data.checkpointCount }}</div>' +
         '<div ng-if="data.race.active && data.race.state === \'finished\'">Rival finished: {{ formatTime(data.race.finishTime) }}</div>' +
         '<div ng-if="data.race.active && data.race.delta != null">Checkpoint vs rival: {{ formatDelta(data.race.delta) }}</div>' +
         '<div ng-if="data.race.result" style="font-weight:bold">{{ data.race.result }}</div>' +
@@ -30,12 +31,18 @@ angular.module('beamng.apps')
         '<div ng-if="data.markerWarning" style="color:#ffcb60">{{ data.markerWarning }}</div>' +
         '<div ng-if="data.scoreWarning" style="color:#ffcb60">{{ data.scoreWarning }}</div>' +
         '<div>Rival aggression: <button ng-click="setAggression(-0.1)" ng-disabled="busy">-</button> ' +
-          '{{ (data.aggression != null ? data.aggression : 0.7) | number:1 }} ' +
+          '{{ (data.aggression != null ? data.aggression : 1.0) | number:1 }} ' +
           '<button ng-click="setAggression(0.1)" ng-disabled="busy">+</button></div>' +
         '<div>Avoid cars: <button ng-click="toggleAvoidCars()" ng-disabled="busy">' +
-          '{{ data.avoidCars ? \'On\' : \'Off\' }}</button></div>' +
+          '{{ data.avoidCars !== false ? \'On\' : \'Off\' }}</button></div>' +
         '<div>Race mode: <button ng-click="toggleRacing()" ng-disabled="busy">' +
           '{{ data.racing !== false ? \'On\' : \'Off\' }}</button></div>' +
+        '<div>Rubberband: <button ng-click="toggleRubberBand()" ng-disabled="busy">' +
+          '{{ data.rubberBand ? \'On\' : \'Off\' }}</button></div>' +
+        '<div>Grip assist: <button ng-click="toggleGripAssist()" ng-disabled="busy">' +
+          '{{ data.gripAssist !== false ? \'On\' : \'Off\' }}</button></div>' +
+        '<div>AI skill params: <button ng-click="toggleAiParams()" ng-disabled="busy">' +
+          '{{ data.aiParams ? \'On\' : \'Off\' }}</button></div>' +
         '<button ng-click="action(\'teleport\')" ng-disabled="busy || active || !stages.length">Teleport</button> ' +
         '<button ng-click="action(\'start\')" ng-disabled="busy || !data.routeReady || ' +
           '(data.state !== \'ready\' && data.state !== \'finished\')">Start</button> ' +
@@ -70,6 +77,10 @@ angular.module('beamng.apps')
         if (metres == null) return '--'
         var m = Math.round(Math.abs(metres))
         return m < 5 ? 'level with you' : m + ' m ' + (metres > 0 ? 'ahead' : 'behind')
+      }
+      scope.formatSpeed = function (mps) {
+        if (mps == null) return '--'
+        return Math.round(Number(mps) * 3.6) + ' km/h'
       }
       function poll() {
         if (polling || scope.busy) return
@@ -123,15 +134,24 @@ angular.module('beamng.apps')
         if (['teleport', 'start', 'race', 'cancel', 'reload'].indexOf(method) !== -1) call(method)
       }
       scope.setAggression = function (step) {
-        var current = scope.data.aggression != null ? Number(scope.data.aggression) : 0.7
+        var current = scope.data.aggression != null ? Number(scope.data.aggression) : 1.0
         var next = Math.round((current + step) * 10) / 10
         if (isFinite(next)) call('setAggression', Math.max(0.3, Math.min(1.5, next)))
       }
       scope.toggleAvoidCars = function () {
-        call('setAvoidCars', scope.data.avoidCars ? 'false' : 'true')
+        call('setAvoidCars', scope.data.avoidCars === false ? 'true' : 'false')
       }
       scope.toggleRacing = function () {
         call('setRacing', scope.data.racing === false ? 'true' : 'false')
+      }
+      scope.toggleRubberBand = function () {
+        call('setRubberBand', scope.data.rubberBand ? 'false' : 'true')
+      }
+      scope.toggleGripAssist = function () {
+        call('setGripAssist', scope.data.gripAssist === false ? 'true' : 'false')
+      }
+      scope.toggleAiParams = function () {
+        call('setAiParams', scope.data.aiParams ? 'false' : 'true')
       }
       scope.selectedStageName = function () {
         var selected = scope.stages[Number(scope.selected) - 1]

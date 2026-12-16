@@ -203,18 +203,22 @@ function M.status()
     routeReady = stage ~= nil and a ~= nil and routeReady(stage, a) or false, markerWarning = markerWarning,
     penalty = penalty, bestTime = best and best.time or nil, splitDelta = splitDelta, splitIndex = splitIndex,
     scoreWarning = scoreWarning, race = M.raceStatus(), aggression = rival.status().aggression,
-    avoidCars = rival.status().avoidCars, racing = rival.status().racing }
+    avoidCars = rival.status().avoidCars, racing = rival.status().racing, rubberBand = rival.status().rubberBand,
+    gripAssist = rival.status().gripAssist, aiParams = rival.status().aiParams }
 end
 
 function M.setAggression(value) return rival.setAggression(value) end
 function M.setAvoidCars(value) return rival.setAvoidCars(value) end
 function M.setRacing(value) return rival.setRacing(value) end
+function M.setRubberBand(value) return rival.setRubberBand(value) end
+function M.setGripAssist(value) return rival.setGripAssist(value) end
+function M.setAiParams(value) return rival.setAiParams(value) end
 
 function M.raceStatus()
   if not raceMode and not raceResult then return nil end
   local r = rival.status()
   return { active = raceMode, state = r.state, checkpoints = r.checkpoints, gap = r.gap, holding = r.holding,
-    finishTime = r.finishTime, delta = rivalDelta, result = raceResult, note = rivalNote }
+    speedCap = r.speedCap, finishTime = r.finishTime, delta = rivalDelta, result = raceResult, note = rivalNote }
 end
 
 function M.onBeamNGEarthTeleported()
