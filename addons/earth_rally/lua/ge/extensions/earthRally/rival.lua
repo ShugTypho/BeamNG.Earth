@@ -4,6 +4,7 @@ local EARTH_M = 6371000
 
 M.CHAIN_STEP_M = 25
 M.CHAIN_COUNT = 16
+M.CHAIN_SPAN_M = 450
 M.REPLAN_BELOW_M = 200
 M.PACE_START_M = 120
 M.PACE_FULL_M = 180
@@ -23,11 +24,26 @@ M.ROAD_REACH_M = 20
 M.NODE_REACH_M = 40
 M.NODE_MIN_AHEAD_M = 15
 M.UNLIMITED_SPEED = 200
-M.AGGRESSION = 0.7
+M.TAIL_GRIP = 7.0
+M.TAIL_SPEED_MIN = 12
+M.TAIL_SPEED_MAX = 65
+M.AGGRESSION = 1.0
 M.AGGRESSION_MIN = 0.3
 M.AGGRESSION_MAX = 1.5
-M.AVOID_CARS = false
+M.AVOID_CARS = true
 M.RACING = true
+M.RUBBER_BAND = false
+M.GRIP_ASSIST = true
+M.DOWNFORCE_COEF = 0.002
+M.DOWNFORCE_MAX = 4.0
+M.SLIP_DEADZONE = 1.5
+M.SLIP_DAMP = 2.5
+M.DEBUG_LOG = false
+M.USE_AI_PARAMS = false
+M.TURN_FORCE = 4
+M.EDGE_DIST = 0.75
+M.AWARENESS_FORCE = 0.25
+M.FRICTION_MULT = 0.9
 M.GRACE_S = 6
 M.STUCK_SPEED = 2
 M.STUCK_S = 4
@@ -133,6 +149,30 @@ function M.paceSpeed(gapVal, playerSpeed)
   return hi + t * (lo - hi)
 end
 
+-- Safe exit speed (m/s) for the tail waypoint of a rolling chain, computed from 3-point Menger curvature
+-- around distance s. Prevents stock AI dead-end braking (0 m/s) on straights without overcooking corners.
+function M.tailSpeed(track, s)
+  if not (track and track.total) then return M.TAIL_SPEED_MAX end
+  local w = 20
+  local s1 = math.max(0, math.min(track.total, s))
+  local s0 = math.max(0, s1 - w)
+  local s2 = math.min(track.total, s1 + w)
+  if s2 - s0 < 10 then return M.TAIL_SPEED_MAX end
+  local p0, p1, p2 = M.pointAt(track, s0), M.pointAt(track, s1), M.pointAt(track, s2)
+  local ax, ay = offset(p0, p1)
+  local bx, by = offset(p2, p1)
+  local a = math.sqrt(ax * ax + ay * ay)
+  local b = math.sqrt(bx * bx + by * by)
+  local cx, cy = bx - ax, by - ay
+  local c = math.sqrt(cx * cx + cy * cy)
+  local denom = a * b * c
+  if denom < 1e-3 then return M.TAIL_SPEED_MAX end
+  local kappa = 2 * math.abs(ay * bx - ax * by) / denom
+  if kappa < 1e-4 then return M.TAIL_SPEED_MAX end
+  local v = math.sqrt(M.TAIL_GRIP / kappa)
+  return math.max(M.TAIL_SPEED_MIN, math.min(M.TAIL_SPEED_MAX, v))
+end
+
 local function speedSnippet(cap)
   return string.format("ai.setSpeedMode('limit'); ai.setSpeed(%.2f)", cap or M.UNLIMITED_SPEED)
 end
@@ -146,17 +186,21 @@ function M.new()
   local self = {}
   local id, state, age, track, cps, cpS
   local nextCp, prev, splits, finishTime, gap
-  local hint, playerHint, driveTimer, speedTimer, respawnWait, planEnd, lastChain, lastTail, lastSpeedCap, holding, assisted
+  local hint, playerHint, driveTimer, speedTimer, respawnWait, planEnd, lastChain, lastRawIds, lastTail, lastSpeedCap, holding, assisted, logging
   local grace, stuckT, flipT, kick
   local aggression = M.AGGRESSION
   local avoidCars = M.AVOID_CARS
   local racing = M.RACING
+  local rubberBand = M.RUBBER_BAND
+  local gripAssist = M.GRIP_ASSIST
+  local aiParams = M.USE_AI_PARAMS
 
   local function reset()
     id, state, age, track, cps, cpS = nil, 'none', 0, nil, nil, nil
     nextCp, prev, splits, finishTime, gap = 1, nil, {}, nil, nil
     hint, playerHint, driveTimer, speedTimer, respawnWait = nil, nil, 0, 0, 0
-    planEnd, lastChain, lastTail, lastSpeedCap, holding, assisted = nil, nil, nil, nil, false, false
+    planEnd, lastChain, lastRawIds, lastTail, lastSpeedCap, holding, assisted = nil, nil, nil, nil, nil, false, false
+    logging = false
     grace, stuckT, flipT, kick = 0, 0, 0, nil
   end
   reset()
@@ -179,91 +223,344 @@ function M.new()
     pcall(obj.queueLuaCommand, obj, text)
   end
 
+  -- Build an undirected adjacency table from BeamNG's single-sided map.nodes.links, keeping drivable
+  -- forward edges (respecting oneWay / inNode).
+  local function buildLinks(nodes)
+    local adj = {}
+    for id, n in pairs(nodes) do
+      if n and n.links then
+        for other, e in pairs(n.links) do
+          if nodes[other] then
+            local oneWay = type(e) == 'table' and e.oneWay
+            local inNode = type(e) == 'table' and e.inNode or nil
+            local driv = type(e) == 'table' and e.drivability or 1
+            if driv > 0 then
+              if not (oneWay and inNode ~= nil and inNode ~= id) then
+                adj[id] = adj[id] or {}
+                adj[id][#adj[id] + 1] = other
+              end
+              if not (oneWay and inNode ~= nil and inNode ~= other) then
+                adj[other] = adj[other] or {}
+                adj[other][#adj[other] + 1] = id
+              end
+            end
+          end
+        end
+      end
+    end
+    return adj
+  end
+
+  -- Walk connected, drivable road-graph edges along the GPS route starting from the rival's current edge.
+  -- Returns rawIds, chain, endS (or nil if the rival is off the graph / links are unavailable).
+  local function walkGraph(a, nodes, mp, s, pos, dx, dy, speed)
+    local n1, n2, roadDist = mp.findClosestRoad(vec3(pos.x, pos.y, pos.z))
+    if not (n1 and nodes[n1]) or (roadDist and roadDist > M.ROAD_REACH_M) then return nil end
+    local adj = buildLinks(nodes)
+    if not (adj[n1] or (n2 and adj[n2])) then return nil end
+
+    local function nodeProgress(id, h)
+      local n = nodes[id]
+      if not n then return nil end
+      local lat, lon = a.toGeo(n.pos.x, n.pos.y, n.pos.z or 0)
+      if not lat then return nil end
+      return M.progress(track, { lat = lat, lon = lon }, h)
+    end
+
+    -- Pick the forward endpoint of the current edge so chain[1] is never behind the car.
+    local cur, curS, walkHint
+    for _, cand in ipairs({ n1, n2 or false }) do
+      if cand and nodes[cand] then
+        local cs, ci, cd = nodeProgress(cand, hint)
+        local n = nodes[cand]
+        local ahead = (not dx) or ((n.pos.x - pos.x) * dx + (n.pos.y - pos.y) * dy)
+        if cs and cd <= M.ROAD_REACH_M and (not dx or ahead >= M.NODE_MIN_AHEAD_M or cs >= track.total) then
+          if not cur or cs < curS then
+            cur, curS, walkHint = cand, cs, ci
+          end
+        end
+      end
+    end
+    if not cur then
+      -- Both endpoints are behind NODE_MIN_AHEAD_M (e.g. very short edge): start from the further-along one.
+      for _, cand in ipairs({ n1, n2 or false }) do
+        if cand and nodes[cand] then
+          local cs, ci, cd = nodeProgress(cand, hint)
+          if cs and cd <= M.ROAD_REACH_M and (not cur or cs > curS) then
+            cur, curS, walkHint = cand, cs, ci
+          end
+        end
+      end
+    end
+    if not cur then return nil end
+
+    local rawIds, chain, seen = { cur }, { string.format('%q', tostring(cur)) }, { [cur] = true }
+    local endS = curS
+    local maxSteps = 120
+    for _ = 1, maxSteps do
+      if endS - s >= M.CHAIN_SPAN_M or endS >= track.total then break end
+      local nbrs = adj[cur]
+      if not nbrs then break end
+      local bestId, bestS, bestIdx, bestScore
+      for _, nxt in ipairs(nbrs) do
+        if not seen[nxt] then
+          local ns, ni, nd = nodeProgress(nxt, walkHint)
+          if ns and nd <= M.ROAD_REACH_M and ns > curS + 0.5 then
+            -- Prefer staying dead-center on the GPS route; break ties by forward progress.
+            local score = nd
+            if not bestScore or score < bestScore - 0.5 or (math.abs(score - bestScore) <= 0.5 and ns > bestS) then
+              bestId, bestS, bestIdx, bestScore = nxt, ns, ni, score
+            end
+          end
+        end
+      end
+      if not bestId then break end
+      seen[bestId] = true
+      rawIds[#rawIds + 1] = bestId
+      chain[#chain + 1] = string.format('%q', tostring(bestId))
+      cur, curS, walkHint, endS = bestId, bestS, bestIdx, bestS
+    end
+
+    -- Drop any prefix nodes too close to (or behind) the car so it can never pass wp[1] before
+    -- queueLuaCommand executes and trigger a U-turn.
+    local leadM = math.max(M.NODE_MIN_AHEAD_M, (speed or 0) * 1.0)
+    while #rawIds > 2 do
+      local ns = nodeProgress(rawIds[1], hint)
+      if ns and ns < s + leadM then
+        table.remove(rawIds, 1)
+        table.remove(chain, 1)
+      else
+        break
+      end
+    end
+    if #rawIds < 2 then return nil end
+    return rawIds, chain, endS
+  end
+
+  -- Ask BeamNG's built-in Dijkstra (map.getPath) for the main-road path from the rival's current forward
+  -- node to the farthest reachable node along the GPS route (up to CHAIN_SPAN_M). Unlike 1-step greedy
+  -- walking, Dijkstra never detours into dead-end scenic turnouts or pullouts inside corners.
+  local function pathGraph(a, nodes, mp, s, pos, dx, dy, speed)
+    if not mp.getPath then return nil end
+    local n1, n2, roadDist = mp.findClosestRoad(vec3(pos.x, pos.y, pos.z))
+    if not (n1 and nodes[n1]) or (roadDist and roadDist > M.ROAD_REACH_M) then return nil end
+
+    local function nodeProgress(id, h)
+      local n = nodes[id]
+      if not n then return nil end
+      local lat, lon = a.toGeo(n.pos.x, n.pos.y, n.pos.z or 0)
+      if not lat then return nil end
+      return M.progress(track, { lat = lat, lon = lon }, h)
+    end
+
+    local startId, startS
+    for _, cand in ipairs({ n1, n2 or false }) do
+      if cand and nodes[cand] then
+        local cs, _, cd = nodeProgress(cand, hint)
+        local n = nodes[cand]
+        local ahead = (not dx) or ((n.pos.x - pos.x) * dx + (n.pos.y - pos.y) * dy)
+        if cs and cd <= M.ROAD_REACH_M and (not dx or ahead >= M.NODE_MIN_AHEAD_M or cs >= track.total) then
+          if not startId or cs < startS then startId, startS = cand, cs end
+        end
+      end
+    end
+    if not startId then
+      for _, cand in ipairs({ n1, n2 or false }) do
+        if cand and nodes[cand] then
+          local cs, _, cd = nodeProgress(cand, hint)
+          if cs and cd <= M.ROAD_REACH_M and (not startId or cs > startS) then startId, startS = cand, cs end
+        end
+      end
+    end
+    if not startId then return nil end
+
+    local maxAt = math.min(track.total, s + M.CHAIN_SPAN_M)
+    local minAt = math.min(track.total, s + 60)
+    local at = maxAt
+    while at >= minAt do
+      local target = M.pointAt(track, at)
+      local tx, ty = a.toGame(target.lat, target.lon, 0)
+      if tx then
+        local tn1, tn2, tDist = mp.findClosestRoad(vec3(tx, ty, pos.z))
+        if tn1 and (not tDist or tDist <= M.ROAD_REACH_M) then
+          local targetId, bestD
+          for _, cand in ipairs({ tn1, tn2 or false }) do
+            local n = cand and nodes[cand]
+            if n and cand ~= startId then
+              local d = math.sqrt((n.pos.x - tx) ^ 2 + (n.pos.y - ty) ^ 2)
+              if not bestD or d < bestD then targetId, bestD = cand, d end
+            end
+          end
+          if targetId then
+            local ok, p = pcall(mp.getPath, startId, targetId)
+            if ok and type(p) == 'table' and #p >= 2 then
+              local rawIds, chain, valid = {}, {}, true
+              for i = 1, #p do
+                local id = p[i]
+                if not ((type(id) == 'string' or type(id) == 'number') and nodes[id]) then
+                  valid = false
+                  break
+                end
+                rawIds[#rawIds + 1] = id
+                chain[#chain + 1] = string.format('%q', tostring(id))
+              end
+              if valid and #rawIds >= 2 then
+                -- Verify the midpoint stays near the GPS route so Dijkstra didn't pick a parallel shortcut.
+                local midId = rawIds[math.ceil(#rawIds / 2)]
+                local _, _, midD = nodeProgress(midId, hint)
+                if not midD or midD <= 35 then
+                  local leadM = math.max(M.NODE_MIN_AHEAD_M, (speed or 0) * 1.0)
+                  while #rawIds > 2 do
+                    local ns = nodeProgress(rawIds[1], hint)
+                    if ns and ns < s + leadM then
+                      table.remove(rawIds, 1)
+                      table.remove(chain, 1)
+                    else
+                      break
+                    end
+                  end
+                  local endS = nodeProgress(rawIds[#rawIds], hint) or at
+                  return rawIds, chain, endS
+                end
+              end
+            end
+          end
+        end
+      end
+      if at == minAt then break end
+      at = math.max(minAt, at - 40)
+    end
+    return nil
+  end
+
   -- Send the AI a chain of road nodes along the route, so it plans a whole stretch instead of one target.
-  -- planEnd: the route distance of the last node sent; the chain is renewed with enough runway to avoid
-  -- stock end-of-path braking. When the renewed chain overlaps the previous tail along adjacent graph edges,
-  -- extend seamlessly with ai.setPath(suffix) instead of restarting driveUsingPath. Between renewals, a
-  -- non-forcing heartbeat restarts the AI only if it dropped out of manual mode or received a new road graph.
-  local function steer(a, obj, s, pos, speed, cap)
+  -- Prefers BeamNG's map.getPath (Dijkstra on the main road, immune to dead-end turnouts), falls back to
+  -- connected edge walking and then route sampling when the rival is off the graph.
+  local function steer(a, obj, s, pos, speed, cap, playerSpeed)
     local horizon = math.max(M.REPLAN_BELOW_M, (speed or 0) * 6)
     local needReplan = not planEnd or (planEnd < track.total and planEnd - s <= horizon)
-    local extChain
+    local src, nodeCount = 'keep', 0
     if needReplan then
       local mp = rawget(_G, 'map')
       if not (mp and mp.getMap and mp.findClosestRoad) then return end
       local nodes = mp.getMap().nodes
       local dx, dy = direction(a, track, s)
-      local chain, rawIds, seen, endS = {}, {}, {}, nil
-      for k = 1, M.CHAIN_COUNT do
-        local at = math.min(track.total, s + k * M.CHAIN_STEP_M)
-        local target = M.pointAt(track, at)
-        local x, y = a.toGame(target.lat, target.lon, 0)
-        if not x then break end
-        local n1, n2, roadDist = mp.findClosestRoad(vec3(x, y, pos.z))
-        if roadDist and roadDist > M.ROAD_REACH_M then break end
-        local best, bestD, sawBehind = nil, nil, false
-        local minAhead = at >= track.total and 0 or M.NODE_MIN_AHEAD_M
-        for _, name in ipairs({ n1 or false, n2 or false }) do
-          local node = name and nodes[name]
-          if node then
-            local d = math.sqrt((node.pos.x - x) ^ 2 + (node.pos.y - y) ^ 2)
-            local ahead = (not dx) or ((node.pos.x - pos.x) * dx + (node.pos.y - pos.y) * dy)
-            if #chain == 0 and dx and ahead < minAhead then
-              if roadDist or d <= M.NODE_REACH_M then sawBehind = true end
-            elseif not bestD or d < bestD then
-              best, bestD = name, d
-            end
-          end
-        end
-        if best and (roadDist or bestD <= M.NODE_REACH_M) then
-          if not seen[best] then
-            seen[best] = true
-            rawIds[#rawIds + 1] = best
-            chain[#chain + 1] = string.format('%q', tostring(best))
-          end
-          endS = at
-        elseif not sawBehind then
-          break
-        end
-        if at >= track.total then break end
+      local rawIds, chain, endS = pathGraph(a, nodes, mp, s, pos, dx, dy, speed)
+      if rawIds then
+        src = 'getPath'
+      else
+        rawIds, chain, endS = walkGraph(a, nodes, mp, s, pos, dx, dy, speed)
+        if rawIds then src = 'walk' end
       end
-      if #chain == 0 then return end
-      if lastTail then
-        for i = 1, #rawIds do
-          if rawIds[i] == lastTail then
-            if i < #rawIds then
-              local suffix = {}
-              for j = i, #chain do suffix[#suffix + 1] = chain[j] end
-              extChain = table.concat(suffix, ',')
-            else
-              needReplan = false
+      if not rawIds then
+        src = 'sample'
+        chain, rawIds, endS = {}, {}, nil
+        local seen = {}
+        for k = 1, M.CHAIN_COUNT do
+          local at = math.min(track.total, s + k * M.CHAIN_STEP_M)
+          local target = M.pointAt(track, at)
+          local x, y = a.toGame(target.lat, target.lon, 0)
+          if not x then break end
+          local n1, n2, roadDist = mp.findClosestRoad(vec3(x, y, pos.z))
+          if roadDist and roadDist > M.ROAD_REACH_M then break end
+          local best, bestD, sawBehind = nil, nil, false
+          local minAhead = at >= track.total and 0 or M.NODE_MIN_AHEAD_M
+          for _, name in ipairs({ n1 or false, n2 or false }) do
+            local node = name and nodes[name]
+            if node then
+              local d = math.sqrt((node.pos.x - x) ^ 2 + (node.pos.y - y) ^ 2)
+              local ahead = (not dx) or ((node.pos.x - pos.x) * dx + (node.pos.y - pos.y) * dy)
+              if #chain == 0 and dx and ahead < minAhead then
+                if roadDist or d <= M.NODE_REACH_M then sawBehind = true end
+              elseif not bestD or d < bestD then
+                best, bestD = name, d
+              end
             end
+          end
+          if best and (roadDist or bestD <= M.NODE_REACH_M) then
+            if not seen[best] then
+              seen[best] = true
+              rawIds[#rawIds + 1] = best
+              chain[#chain + 1] = string.format('%q', tostring(best))
+            end
+            endS = at
+          elseif not sawBehind then
+            break
+          end
+          if at >= track.total then break end
+        end
+      end
+      nodeCount = #chain
+      if #chain == 0 then
+        if M.DEBUG_LOG and logging and log then
+          log('I', 'earthRally', string.format(
+            'rival: gap=%+.0f pSpd=%.1f rSpd=%.1f cap=%s runway=0 nodes=0 src=%s replan=fail',
+            gap or 0, playerSpeed or 0, speed or 0, cap and string.format('%.1f', cap) or 'off', src))
+        end
+        return
+      end
+      if lastTail and rawIds[#rawIds] == lastTail then
+        needReplan = false
+      end
+      planEnd = endS
+      lastRawIds = rawIds
+      lastChain = table.concat(chain, ',')
+      lastTail = rawIds[#rawIds]
+    elseif lastRawIds and #lastRawIds > 2 then
+      -- Trim passed prefix nodes before sending the heartbeat, so if a mapmgr.mapData reload
+      -- (_earthRallyMap ~= md) restarts driveUsingPath, wp[1] is never behind the car.
+      local mp = rawget(_G, 'map')
+      local nodes = mp and mp.getMap and mp.getMap().nodes
+      if nodes then
+        local leadM = math.max(M.NODE_MIN_AHEAD_M, (speed or 0) * 1.0)
+        local trimmed = false
+        while #lastRawIds > 2 do
+          local n = nodes[lastRawIds[1]]
+          if not n then break end
+          local lat, lon = a.toGeo(n.pos.x, n.pos.y, n.pos.z or 0)
+          if not lat then break end
+          local ns = M.progress(track, { lat = lat, lon = lon }, hint)
+          if ns and ns < s + leadM then
+            table.remove(lastRawIds, 1)
+            trimmed = true
+          else
             break
           end
         end
+        if trimmed then
+          local rebuilt = {}
+          for i = 1, #lastRawIds do rebuilt[i] = string.format('%q', tostring(lastRawIds[i])) end
+          lastChain = table.concat(rebuilt, ',')
+        end
       end
-      planEnd = endS
-      lastChain = table.concat(chain, ',')
-      lastTail = rawIds[#rawIds]
     end
     if not lastChain then return end
+    local tailV = M.tailSpeed(track, planEnd or s)
+    if M.DEBUG_LOG and logging and log then
+      log('I', 'earthRally', string.format(
+        'rival: gap=%+.0f pSpd=%.1f rSpd=%.1f cap=%s tailV=%.0f runway=%.0f nodes=%d src=%s replan=%s',
+        gap or 0, playerSpeed or 0, speed or 0, cap and string.format('%.1f', cap) or 'off',
+        tailV, planEnd and (planEnd - s) or 0, nodeCount, src, tostring(needReplan)))
+    end
     if needReplan then lastSpeedCap = cap end
     local targetSpeed = cap or M.UNLIMITED_SPEED
-    local atFinish = planEnd and planEnd >= track.total
-    local wpSpeedsArg = atFinish and ", wpSpeeds={[wp[#wp]]=100}" or ""
+    local rbMode = rubberBand and 'rubberBand' or 'off'
+    local paramsArg = aiParams and string.format(
+      "if ai.setParameters then ai.setParameters({edgeDist=%.2f, turnForceCoef=%.2f, awarenessForceCoef=%.2f, staticFrictionCoefMult=%.2f}) end; ",
+      M.EDGE_DIST, M.TURN_FORCE, M.AWARENESS_FORCE, M.FRICTION_MULT)
+      or string.format("if ai.setParameters then ai.setParameters({awarenessForceCoef=%.2f}) end; ", M.AWARENESS_FORCE)
     command(obj, string.format(
-      "local md=mapmgr and mapmgr.mapData; local wp={%s}; local ext=%s; local ok=md and md.graph~=nil; "
+      "local md=mapmgr and mapmgr.mapData; local wp={%s}; local ok=md and md.graph~=nil; "
         .. "if ok then for i=1,#wp do if not md.graph[wp[i]] then ok=false break end end end; "
         .. "if not ok then if mapmgr and mapmgr.requestMap then mapmgr.requestMap() end "
-        .. "else local adj=ext and #ext>1; if adj then for i=1,#ext-1 do "
-        .. "if not (md.graph[ext[i]] and md.graph[ext[i]][ext[i+1]]) then adj=false break end end end; "
-        .. "if adj and ai.mode=='manual' and _earthRallyMap==md then ai.setPath(ext); %s "
         .. "elseif %s or ai.mode~='manual' or _earthRallyMap~=md then "
-        .. "ai.driveUsingPath{wpTargetList=wp%s, driveInLane='off', avoidCars='%s', aggression=%.2f, routeSpeedMode='limit', routeSpeed=%.2f}; "
-        .. "%s; ai.setAggression(%.2f); if ai.setRacing then ai.setRacing(%s) end; _earthRallyMap=md end end",
-      lastChain, extChain and ('{' .. extChain .. '}') or 'nil', speedSnippet(cap),
-      needReplan and 'true' or 'false', wpSpeedsArg, avoidCars and 'on' or 'off', aggression, targetSpeed,
-      speedSnippet(cap), aggression, racing and 'true' or 'false'))
+        .. "ai.driveUsingPath{wpTargetList=wp, wpSpeeds={[wp[#wp]]=%.1f}, driveInLane='off', avoidCars='%s', aggression=%.2f, routeSpeedMode='limit', routeSpeed=%.2f}; "
+        .. "%s; ai.setAggression(%.2f); "
+        .. "if ai.setAggressionMode then ai.setAggressionMode('%s') end; "
+        .. "%s"
+        .. "if ai.setRacing then ai.setRacing(%s) end; _earthRallyMap=md end",
+      lastChain, needReplan and 'true' or 'false', tailV, avoidCars and 'on' or 'off', aggression, targetSpeed,
+      speedSnippet(cap), aggression, rbMode, paramsArg, racing and 'true' or 'false'))
   end
 
   local function applySpeed(obj, cap)
@@ -274,8 +571,37 @@ function M.new()
     command(obj, speedSnippet(cap))
   end
 
+  local function applyGripAssist(obj, dtSim)
+    if not gripAssist or dtSim <= 0 or dtSim > 0.1 then return end
+    if not (obj.getVelocity and obj.getDirectionVector and obj.getDirectionVectorUp and obj.applyClusterVelocityScaleAdd) then return end
+    local vel = obj:getVelocity()
+    local up = obj:getDirectionVectorUp()
+    local fwd = obj:getDirectionVector()
+    if not (vel and up and fwd) or up.z < 0.7 or vel.z < -8 then return end
+    local speed2 = vel.x * vel.x + vel.y * vel.y + vel.z * vel.z
+    if speed2 < 100 then return end -- below 10 m/s
+    local aDown = math.min(M.DOWNFORCE_MAX, M.DOWNFORCE_COEF * speed2)
+    local dvx = -up.x * aDown * dtSim
+    local dvy = -up.y * aDown * dtSim
+    local dvz = -up.z * aDown * dtSim
+    local rx = fwd.y * up.z - fwd.z * up.y
+    local ry = fwd.z * up.x - fwd.x * up.z
+    local rz = fwd.x * up.y - fwd.y * up.x
+    local rl = math.sqrt(rx * rx + ry * ry + rz * rz)
+    if rl > 1e-4 then
+      rx, ry, rz = rx / rl, ry / rl, rz / rl
+      local vLat = vel.x * rx + vel.y * ry + vel.z * rz
+      if math.abs(vLat) > M.SLIP_DEADZONE then
+        local excess = vLat > 0 and (vLat - M.SLIP_DEADZONE) or (vLat + M.SLIP_DEADZONE)
+        local damp = -excess * math.min(0.5, M.SLIP_DAMP * dtSim)
+        dvx, dvy, dvz = dvx + rx * damp, dvy + ry * damp, dvz + rz * damp
+      end
+    end
+    pcall(obj.applyClusterVelocityScaleAdd, obj, -1, 1, dvx, dvy, dvz)
+  end
+
   local function hold(obj)
-    holding, planEnd, lastChain, lastTail, lastSpeedCap = true, nil, nil, nil, nil
+    holding, planEnd, lastChain, lastRawIds, lastTail, lastSpeedCap = true, nil, nil, nil, nil, nil
     command(obj, "ai.setMode('stop')")
   end
 
@@ -295,7 +621,7 @@ function M.new()
     -- Launch once the reset has settled, alongside the first steer command, capped so a corner respawn is safe.
     local launchV = math.min(M.RESPAWN_MAX_SPEED, math.max(0, tonumber(speed) or 0))
     kick = launchV > 1 and { x = dx * launchV, y = dy * launchV, speed = launchV } or nil
-    prev, planEnd, lastChain, lastTail, lastSpeedCap, assisted, holding = nil, nil, nil, nil, nil, true, false
+    prev, planEnd, lastChain, lastRawIds, lastTail, lastSpeedCap, assisted, holding = nil, nil, nil, nil, nil, nil, true, false
     driveTimer, speedTimer, respawnWait, grace, stuckT, flipT = 0, 0, M.RESPAWN_SETTLE_S, M.GRACE_S, 0, 0
     while cps[nextCp] and cpS[nextCp] <= s do
       splits[nextCp] = runTime
@@ -364,7 +690,7 @@ function M.new()
       return true
     end
     if state ~= 'racing' or a.rebasing() then
-      if a.rebasing() then prev, planEnd, lastChain, lastTail, lastSpeedCap = nil, nil, nil, nil, nil end
+      if a.rebasing() then prev, planEnd, lastChain, lastRawIds, lastTail, lastSpeedCap = nil, nil, nil, nil, nil, nil end
       return true
     end
     local pos = obj:getPosition()
@@ -386,6 +712,10 @@ function M.new()
         nextCp = nextCp + 1
         if not cps[nextCp] then
           finishTime, state = splits[nextCp - 1], 'finished'
+          if M.DEBUG_LOG and logging and log then
+            log('I', 'earthRally', string.format('rival: race end (finished in %.2f s)', finishTime))
+          end
+          logging = false
           hold(obj)
           return true
         end
@@ -423,6 +753,7 @@ function M.new()
       hold(obj)
       return true
     end
+    applyGripAssist(obj, dtSim)
     local cap = M.paceSpeed(gap, playerPose.speed)
     driveTimer = driveTimer + stepReal
     speedTimer = speedTimer + stepReal
@@ -431,7 +762,7 @@ function M.new()
       speedTimer = 0
       local vel = obj.getVelocity and obj:getVelocity()
       local rivalSpeed = vel and math.sqrt(vel.x ^ 2 + vel.y ^ 2 + vel.z ^ 2) or 0
-      steer(a, obj, s, pos, rivalSpeed, cap)
+      steer(a, obj, s, pos, rivalSpeed, cap, playerPose.speed)
       applySpeed(obj, cap)
     elseif speedTimer >= M.SPEED_INTERVAL_S then
       speedTimer = 0
@@ -446,7 +777,13 @@ function M.new()
     local ok, why = freeze(obj, false)
     if not ok then return false, why end
     state, driveTimer, speedTimer, respawnWait, prev, grace = 'racing', M.DRIVE_INTERVAL_S, 0, 0, nil, M.GRACE_S
-    planEnd, lastChain, lastTail, lastSpeedCap = nil, nil, nil, nil
+    planEnd, lastChain, lastRawIds, lastTail, lastSpeedCap = nil, nil, nil, nil, nil
+    logging = M.DEBUG_LOG
+    if logging and log then
+      log('I', 'earthRally', string.format(
+        'rival: race start (aggression=%.2f avoidCars=%s racing=%s rubberBand=%s gripAssist=%s)',
+        aggression, avoidCars and 'on' or 'off', tostring(racing), tostring(rubberBand), tostring(gripAssist)))
+    end
     command(obj, 'mapmgr.requestMap()')
     return true
   end
@@ -484,11 +821,58 @@ function M.new()
     return true
   end
 
-  -- The graph was replaced by a rebase or a streamed navgraph reload: ask the AI for its path again.
-  function self.rebased() prev, planEnd, lastChain, lastTail, lastSpeedCap = nil, nil, nil, nil, nil end
-  function self.graphChanged() planEnd, lastChain, lastTail = nil, nil, nil end
+  -- Whether BeamNG's AI rubber-banding aggression mode is enabled; applies to the running rival at once.
+  function self.setRubberBand(value)
+    if type(value) ~= 'boolean' then return false, 'Invalid rubber-band setting.' end
+    rubberBand = value
+    local obj = object()
+    if obj and state == 'racing' and not holding then
+      local mode = rubberBand and 'rubberBand' or 'off'
+      command(obj, string.format("if ai.setAggressionMode then ai.setAggressionMode('%s') end", mode))
+    end
+    return true
+  end
+
+  -- Whether subtle downforce + lateral-slip damping assist is applied to the rival.
+  function self.setGripAssist(value)
+    if type(value) ~= 'boolean' then return false, 'Invalid grip-assist setting.' end
+    gripAssist = value
+    return true
+  end
+
+  -- Whether BeamNG's raceAiParameters tuning (edgeDist, turnForceCoef, staticFrictionCoefMult) is applied.
+  function self.setAiParams(value)
+    if type(value) ~= 'boolean' then return false, 'Invalid AI-params setting.' end
+    aiParams = value
+    local obj = object()
+    if obj and state == 'racing' and not holding then
+      if aiParams then
+        command(obj, string.format(
+          'if ai.setParameters then ai.setParameters({edgeDist=%.2f, turnForceCoef=%.2f, awarenessForceCoef=%.2f, staticFrictionCoefMult=%.2f}) end',
+          M.EDGE_DIST, M.TURN_FORCE, M.AWARENESS_FORCE, M.FRICTION_MULT))
+      else
+        command(obj, string.format(
+          'if ai.setParameters then ai.setParameters({edgeDist=0, turnForceCoef=1, awarenessForceCoef=%.2f, staticFrictionCoefMult=1}) end',
+          M.AWARENESS_FORCE))
+      end
+    end
+    return true
+  end
+
+  -- The graph was replaced by a rebase or a streamed navgraph reload. On rebase, always replan;
+  -- on streamed graph updates, only replan if the current path's tail node was actually removed
+  -- (otherwise let the vehicle-Lua heartbeat re-bind the existing chain without mid-corner restarts).
+  function self.rebased() prev, planEnd, lastChain, lastRawIds, lastTail, lastSpeedCap = nil, nil, nil, nil, nil, nil end
+  function self.graphChanged()
+    local mp = rawget(_G, 'map')
+    local nodes = mp and mp.getMap and mp.getMap().nodes
+    if not (lastTail and nodes and nodes[lastTail]) then
+      planEnd, lastChain, lastRawIds, lastTail = nil, nil, nil, nil
+    end
+  end
 
   function self.despawn()
+    if logging and log then log('I', 'earthRally', 'rival: race end (despawned/cancelled)') end
     local obj = object()
     if obj and obj.delete then pcall(obj.delete, obj) end
     reset()
@@ -498,7 +882,8 @@ function M.new()
     local done = 0
     for _ in pairs(splits) do done = done + 1 end
     return { state = state, checkpoints = done, splits = splits, finishTime = finishTime, gap = gap,
-      holding = holding, assisted = assisted, aggression = aggression, avoidCars = avoidCars, racing = racing }
+      holding = holding, assisted = assisted, aggression = aggression, avoidCars = avoidCars, racing = racing,
+      rubberBand = rubberBand, gripAssist = gripAssist, aiParams = aiParams, speedCap = lastSpeedCap }
   end
 
   return self
