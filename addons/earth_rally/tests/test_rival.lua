@@ -19,11 +19,11 @@ local pt = rival.pointAt(track, .005 * M_PER_DEG)
 T.check(math.abs(pt.lat - .005) < 1e-6 and math.abs(pt.lon) < 1e-9, 'pointAt interpolates')
 T.check(rival.pointAt(track, 1e9).lon == .01, 'pointAt clamps to the end')
 
-T.check(rival.paceSpeed(100, 30) == nil, 'no speed cap below pace threshold')
-local midCap = rival.paceSpeed(150, 30)
+T.check(rival.paceSpeed(280, 30) == nil, 'no speed cap below pace threshold')
+local midCap = rival.paceSpeed(330, 30)
 T.check(midCap and midCap > 25.5 and midCap < 50, 'speed cap tapers between pace start and full')
-T.check(math.abs(rival.paceSpeed(180, 30) - 25.5) < 1e-6, 'speed cap matches 85% of player speed at full pace')
-T.check(rival.paceSpeed(200, 0) == rival.PACE_MIN_SPEED, 'speed cap respects minimum rolling speed')
+T.check(math.abs(rival.paceSpeed(360, 30) - 25.5) < 1e-6, 'speed cap matches 85% of player speed at full pace')
+T.check(rival.paceSpeed(380, 0) == rival.PACE_MIN_SPEED, 'speed cap respects minimum rolling speed')
 T.check(rival.tailSpeed(track, 500) == rival.TAIL_SPEED_MAX, 'straight tail uses max exit speed')
 T.check(rival.tailSpeed(track, .01 * M_PER_DEG) < 20, 'sharp 90-degree corner tail clamps exit speed')
 
@@ -127,9 +127,9 @@ T.check(commands[#commands]:find('wpSpeeds={[wp[#wp]]=65.0}', 1, true) and comma
   'rival enables racing mode and sets safe curvature tail speed')
 T.check(commands[#commands]:find("routeSpeedMode='limit', routeSpeed=200.00", 1, true),
   'unrestricted pace uses explicit limit mode with high ceiling')
-T.check(commands[#commands]:find('awarenessForceCoef=0.25', 1, true)
-  and not commands[#commands]:find('turnForceCoef=', 1, true),
-  'awarenessForceCoef is active while other AI skill parameters stay disabled')
+T.check(commands[#commands]:find('turnForceCoef=3.50', 1, true)
+  and commands[#commands]:find('staticFrictionCoefMult=1.05', 1, true),
+  'racing-line AI skill params are active by default')
 T.check(commands[#commands]:find('elseif true or', 1, true), 'initial steer forces path start')
 T.check(rival.CHAIN_COUNT == 16 and queries == 16 and math.abs(map.nodes.N16.pos.y - (100 + 16 * rival.CHAIN_STEP_M)) < 2,
   'the chain spans the route ahead')
@@ -146,13 +146,22 @@ rally.onBeamNGEarthContentChanged({ kinds = { graph = true } })
 rally.onUpdate(1, 1)
 T.check(queries == prevQueries and commands[#commands]:find('elseif false or', 1, true),
   'navgraph update keeps the active chain when its tail node is still present')
+local cmdsBeforeMap = #commands
+rally.onVehicleMapmgrUpdate(ids.rival)
+rally.onUpdate(0.05, 0.05)
+T.check(#commands > cmdsBeforeMap, 'onVehicleMapmgrUpdate re-sends the path on the next frame')
+local queriesBeforeStale = queries
+rally.onRivalStalePath()
+rally.onUpdate(0.05, 0.05)
+T.check(queries > queriesBeforeStale and commands[#commands]:find('elseif true or', 1, true),
+  'onRivalStalePath invalidates the chain and replans immediately')
 map.nodes = {}
 rally.onBeamNGEarthContentChanged({ kinds = { graph = true } })
 rally.onUpdate(1, 1)
-T.check(queries > prevQueries and commands[#commands]:find('elseif true or', 1, true),
+T.check(queries > queriesBeforeStale and commands[#commands]:find('elseif true or', 1, true),
   'navgraph reload invalidates the chain and replans when its tail node disappears')
 
-rivalPos = mapVec(0, 160, 0)
+rivalPos = mapVec(0, 340, 0)
 pos.speed = 25
 rally.onUpdate(0.5, 0.5)
 T.check(not rally.status().race.holding and rally.status().race.speedCap ~= nil
@@ -183,6 +192,22 @@ pos.lat = .0075
 rally.onUpdate(1, 1)
 T.check(placed and placed.y > .0075 * M_PER_DEG - 60 and placed.y < .0075 * M_PER_DEG,
   'a rival left far behind is put back on the route behind the player')
+
+-- Verify groundHeight nil skips respawn, and 'land' kind triggers behind-respawn even under MAX_BEHIND_M.
+local origGround = beamngEarth_api.groundHeight
+placed = nil
+beamngEarth_api.groundHeight = function() return nil end
+rivalPos = mapVec(0, 0, 0)
+rally.onUpdate(1, 1)
+T.check(placed == nil, 'respawn is skipped when groundHeight is unavailable')
+beamngEarth_api.groundHeight = function(_, y)
+  if y < .0075 * M_PER_DEG - 150 then return 0, 'land' end
+  return 0, 'terrain'
+end
+rivalPos = mapVec(0, .0075 * M_PER_DEG - 200, 0)
+rally.onUpdate(1, 1)
+T.check(placed ~= nil, 'rival off the collidable terrain block behind player respawns immediately')
+beamngEarth_api.groundHeight = origGround
 
 placed = nil
 kicked = nil
@@ -224,15 +249,16 @@ T.check(rally.setRubberBand(true) and rally.status().rubberBand == true, 'rubber
 T.check(commands[#commands]:find("ai.setAggressionMode('rubberBand')", 1, true), 'rubberBand applies to the running rival')
 T.check(not rally.setRubberBand('yes'), 'invalid rubberBand is rejected')
 rally.setRubberBand(false)
-T.check(rally.status().gripAssist == true, 'gripAssist defaults to on')
-T.check(rally.setGripAssist(false) and rally.status().gripAssist == false, 'gripAssist is toggleable')
+T.check(rally.status().gripAssist == false, 'gripAssist defaults to off')
+T.check(rally.setGripAssist(true) and rally.status().gripAssist == true, 'gripAssist is toggleable')
 T.check(not rally.setGripAssist('no'), 'invalid gripAssist is rejected')
-rally.setGripAssist(true)
-T.check(rally.status().aiParams == false, 'aiParams defaults to off')
-T.check(rally.setAiParams(true) and rally.status().aiParams == true, 'aiParams is toggleable')
-T.check(commands[#commands]:find('turnForceCoef=4.00', 1, true), 'aiParams applies to the running rival')
+rally.setGripAssist(false)
+T.check(rally.status().aiParams == true, 'aiParams defaults to on')
+T.check(rally.setAiParams(false) and rally.status().aiParams == false, 'aiParams is toggleable')
+T.check(commands[#commands]:find('turnForceCoef=2', 1, true) and commands[#commands]:find('staticFrictionCoefMult=0.95', 1, true),
+  'disabling aiParams restores stock BeamNG defaults')
+T.check(rally.setAiParams(true) and commands[#commands]:find('turnForceCoef=3.50', 1, true), 'aiParams applies to the running rival')
 T.check(not rally.setAiParams('yes'), 'invalid aiParams is rejected')
-rally.setAiParams(false)
 
 pos.lat = .0095
 rally.onUpdate(1, 1)

@@ -241,6 +241,9 @@ function M.onBeamNGEarthContentChanged(info)
   if info and info.kinds and info.kinds.graph then rival.graphChanged() end
 end
 
+function M.onVehicleMapmgrUpdate(id) rival.onMapUpdate(id) end
+function M.onRivalStalePath() rival.requestReplan() end
+
 function M.onVehicleSwitched(oldId, newId)
   if runVehicle and oldId == runVehicle and newId ~= oldId then cancel('Stage cancelled: vehicle changed.') end
 end
