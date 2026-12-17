@@ -19,6 +19,7 @@ angular.module('beamng.apps')
           '{{ data.splitDelta == null ? "--" : formatDelta(data.splitDelta) }}</div>' +
         '<div ng-if="data.state === \'countdown\'">Starting in {{ data.countdown }}</div>' +
         '<div ng-if="data.state === \'running\'">Checkpoint {{ data.nextCheckpoint }} / {{ data.checkpointCount }}</div>' +
+        '<div ng-if="data.watchMode" style="color:#7dd3fc">Watching AI &middot; crashes: {{ data.aiTest.crashes || 0 }}</div>' +
         '<div ng-if="data.race.active && data.race.state === \'racing\'">Rival: ' +
           '{{ data.race.holding ? "waiting for you" : formatGap(data.race.gap) }}' +
           '<span ng-if="!data.race.holding && data.race.speedCap != null"> &middot; cap {{ formatSpeed(data.race.speedCap) }}</span>' +
@@ -30,6 +31,7 @@ angular.module('beamng.apps')
         '<div style="margin:5px 0;min-height:32px">{{ error || displayMessage() }}</div>' +
         '<div ng-if="data.markerWarning" style="color:#ffcb60">{{ data.markerWarning }}</div>' +
         '<div ng-if="data.scoreWarning" style="color:#ffcb60">{{ data.scoreWarning }}</div>' +
+        '<div ng-if="data.aiTest && data.aiTest.warning" style="color:#ffcb60">{{ data.aiTest.warning }}</div>' +
         '<div>Rival aggression: <button ng-click="setAggression(-0.1)" ng-disabled="busy">-</button> ' +
           '{{ (data.aggression != null ? data.aggression : 1.0) | number:1 }} ' +
           '<button ng-click="setAggression(0.1)" ng-disabled="busy">+</button></div>' +
@@ -42,12 +44,47 @@ angular.module('beamng.apps')
         '<div>Grip assist: <button ng-click="toggleGripAssist()" ng-disabled="busy">' +
           '{{ data.gripAssist ? \'On\' : \'Off\' }}</button></div>' +
         '<div>AI skill params: <button ng-click="toggleAiParams()" ng-disabled="busy">' +
-          '{{ data.aiParams !== false ? \'On\' : \'Off\' }}</button></div>' +
+          '{{ data.aiParams !== false ? \'On\' : \'Off\' }}</button> ' +
+          '<button ng-click="toggleAiLab()">{{ showAiLab ? \'Hide AI Lab\' : \'AI Lab\' }}</button></div>' +
+        '<div ng-if="showAiLab" style="margin:6px 0;padding:6px;border:1px solid rgba(255,255,255,.2);font-size:12px">' +
+          '<div>Debug draw: <button ng-click="cycleDebugDraw()" ng-disabled="busy">{{ debugDrawLabel() }}</button></div>' +
+          '<div style="margin:4px 0">Preset: ' +
+            '<button ng-click="applyPreset(\'stock\')" ng-disabled="busy">Stock</button> ' +
+            '<button ng-click="applyPreset(\'rally\')" ng-disabled="busy">Rally</button> ' +
+            '<button ng-click="applyPreset(\'grip\')" ng-disabled="busy">Grip</button></div>' +
+          '<div>Turn force: <button ng-click="stepParam(\'turnForceCoef\', -0.25)" ng-disabled="busy">-</button> ' +
+            '{{ aiParam(\'turnForceCoef\', 3.5) | number:2 }} ' +
+            '<button ng-click="stepParam(\'turnForceCoef\', 0.25)" ng-disabled="busy">+</button></div>' +
+          '<div>Edge dist: <button ng-click="stepParam(\'edgeDist\', -0.25)" ng-disabled="busy">-</button> ' +
+            '{{ aiParam(\'edgeDist\', 0.0) | number:2 }} ' +
+            '<button ng-click="stepParam(\'edgeDist\', 0.25)" ng-disabled="busy">+</button></div>' +
+          '<div>Look-ahead Kv: <button ng-click="stepParam(\'lookAheadKv\', -0.05)" ng-disabled="busy">-</button> ' +
+            '{{ aiParam(\'lookAheadKv\', 0.6) | number:2 }} ' +
+            '<button ng-click="stepParam(\'lookAheadKv\', 0.05)" ng-disabled="busy">+</button></div>' +
+          '<div>Friction mult: <button ng-click="stepParam(\'staticFrictionCoefMult\', -0.05)" ng-disabled="busy">-</button> ' +
+            '{{ aiParam(\'staticFrictionCoefMult\', 1.05) | number:2 }} ' +
+            '<button ng-click="stepParam(\'staticFrictionCoefMult\', 0.05)" ng-disabled="busy">+</button></div>' +
+          '<div>Awareness: <button ng-click="stepParam(\'awarenessForceCoef\', -0.05)" ng-disabled="busy">-</button> ' +
+            '{{ aiParam(\'awarenessForceCoef\', 0.25) | number:2 }} ' +
+            '<button ng-click="stepParam(\'awarenessForceCoef\', 0.05)" ng-disabled="busy">+</button></div>' +
+          '<div>Boost (m/s&sup2;): <button ng-click="stepParam(\'boostAccel\', -0.25)" ng-disabled="busy">-</button> ' +
+            '{{ aiParam(\'boostAccel\', 1.0) | number:2 }} ' +
+            '<button ng-click="stepParam(\'boostAccel\', 0.25)" ng-disabled="busy">+</button></div>' +
+          '<div ng-if="data.aiTest && data.aiTest.last" style="margin-top:6px;color:#cbd5e1">' +
+            'Last AI run ({{ data.aiTest.last.reason }}): ' +
+            '{{ data.aiTest.last.avgKmh }} avg / {{ data.aiTest.last.maxKmh }} max km/h &middot; ' +
+            '{{ data.aiTest.last.crashes }} crashes &middot; ' +
+            '{{ data.aiTest.last.offRoadS }}s off-road &middot; ' +
+            '{{ (data.aiTest.last.getPathRate * 100) | number:0 }}% getPath' +
+          '</div>' +
+        '</div>' +
         '<button ng-click="action(\'teleport\')" ng-disabled="busy || active || !stages.length">Teleport</button> ' +
         '<button ng-click="action(\'start\')" ng-disabled="busy || !data.routeReady || ' +
           '(data.state !== \'ready\' && data.state !== \'finished\')">Start</button> ' +
         '<button ng-click="action(\'race\')" ng-disabled="busy || !data.routeReady || ' +
           '(data.state !== \'ready\' && data.state !== \'finished\')">Race</button> ' +
+        '<button ng-click="action(\'watch\')" ng-disabled="busy || !data.routeReady || ' +
+          '(data.state !== \'ready\' && data.state !== \'finished\')">Watch AI</button> ' +
         '<button ng-click="action(\'cancel\')" ng-disabled="busy || (!active && !data.held)">Cancel</button> ' +
         '<button ng-click="action(\'reload\')" ng-disabled="busy || active || data.held">Reload stages</button>' +
       '</div>',
@@ -59,8 +96,19 @@ angular.module('beamng.apps')
       scope.error = ''
       scope.busy = false
       scope.stageMenuOpen = false
+      scope.showAiLab = false
       var polling = false
       var revision = 0
+      var PARAM_BOUNDS = {
+        turnForceCoef: [0, 5],
+        edgeDist: [-2, 2],
+        awarenessForceCoef: [0, 2],
+        lookAheadKv: [0.3, 1.0],
+        staticFrictionCoefMult: [0.75, 1.5],
+        boostAccel: [0, 3],
+      }
+      var DEBUG_MODES = ['off', 'trajectory', 'speeds']
+      var PRESETS = ['stock', 'rally', 'grip']
       function time(seconds) {
         var cs = Math.floor(Math.max(0, Number(seconds) || 0) * 100)
         var minutes = Math.floor(cs / 6000)
@@ -131,12 +179,12 @@ angular.module('beamng.apps')
         })
       }
       scope.action = function (method) {
-        if (['teleport', 'start', 'race', 'cancel', 'reload'].indexOf(method) !== -1) call(method)
+        if (['teleport', 'start', 'race', 'watch', 'cancel', 'reload'].indexOf(method) !== -1) call(method)
       }
       scope.setAggression = function (step) {
         var current = scope.data.aggression != null ? Number(scope.data.aggression) : 1.0
         var next = Math.round((current + step) * 10) / 10
-        if (isFinite(next)) call('setAggression', Math.max(0.3, Math.min(1.5, next)))
+        if (isFinite(next)) call('setAggression', Math.max(0.3, Math.min(2.0, next)))
       }
       scope.toggleAvoidCars = function () {
         call('setAvoidCars', scope.data.avoidCars === false ? 'true' : 'false')
@@ -152,6 +200,36 @@ angular.module('beamng.apps')
       }
       scope.toggleAiParams = function () {
         call('setAiParams', scope.data.aiParams === false ? 'true' : 'false')
+      }
+      scope.toggleAiLab = function () {
+        scope.showAiLab = !scope.showAiLab
+      }
+      scope.aiParam = function (name, fallback) {
+        var ai = scope.data.ai
+        return ai && ai[name] != null ? Number(ai[name]) : fallback
+      }
+      scope.stepParam = function (name, step) {
+        var bounds = PARAM_BOUNDS[name]
+        if (!bounds) return
+        var current = scope.aiParam(name, bounds[0])
+        var next = Math.round((current + step) * 100) / 100
+        if (isFinite(next)) {
+          next = Math.max(bounds[0], Math.min(bounds[1], next))
+          call('setParam', '"' + name + '", ' + next)
+        }
+      }
+      scope.debugDrawLabel = function () {
+        var mode = scope.data.ai && scope.data.ai.debugDraw || 'off'
+        return mode.charAt(0).toUpperCase() + mode.slice(1)
+      }
+      scope.cycleDebugDraw = function () {
+        var current = scope.data.ai && scope.data.ai.debugDraw || 'off'
+        var idx = DEBUG_MODES.indexOf(current)
+        var next = DEBUG_MODES[(idx + 1) % DEBUG_MODES.length]
+        call('setDebugDraw', '"' + next + '"')
+      }
+      scope.applyPreset = function (name) {
+        if (PRESETS.indexOf(name) !== -1) call('applyPreset', '"' + name + '"')
       }
       scope.selectedStageName = function () {
         var selected = scope.stages[Number(scope.selected) - 1]

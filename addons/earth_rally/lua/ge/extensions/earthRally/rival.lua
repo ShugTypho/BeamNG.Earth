@@ -31,7 +31,7 @@ M.TAIL_SPEED_MIN = 12
 M.TAIL_SPEED_MAX = 65
 M.AGGRESSION = 1.0
 M.AGGRESSION_MIN = 0.3
-M.AGGRESSION_MAX = 1.5
+M.AGGRESSION_MAX = 2.0
 M.AVOID_CARS = true
 M.RACING = true
 M.RUBBER_BAND = false
@@ -42,10 +42,12 @@ M.SLIP_DEADZONE = 1.5
 M.SLIP_DAMP = 2.5
 M.BOOST_ACCEL = 1.0
 M.DEBUG_LOG = false
+M.DEBUG_DRAW = 'off'
 M.USE_AI_PARAMS = true
 M.TURN_FORCE = 3.5
 M.EDGE_DIST = 0.0
 M.AWARENESS_FORCE = 0.25
+M.LOOK_AHEAD_KV = 0.60
 M.FRICTION_MULT = 1.05
 M.GRACE_S = 6
 M.STUCK_SPEED = 2
@@ -185,28 +187,61 @@ local function bridge()
   return b and b.executeAction and b or nil
 end
 
+local PARAM_LIMITS = {
+  turnForceCoef = { 0, 5 },
+  edgeDist = { -2, 2 },
+  awarenessForceCoef = { 0, 2 },
+  lookAheadKv = { 0.3, 1.0 },
+  staticFrictionCoefMult = { 0.75, 1.5 },
+  boostAccel = { 0, 3 },
+}
+
+local DEBUG_MODES = { off = true, trajectory = true, speeds = true }
+
+local function debugDrawSnippet(mode)
+  return string.format("if ai.setVehicleDebugMode then ai.setVehicleDebugMode({debugMode='%s'}) end", mode)
+end
+
 function M.new()
   local self = {}
-  local id, state, age, track, cps, cpS
+  local id, state, age, track, cps, cpS, owned
   local nextCp, prev, splits, finishTime, gap
   local hint, playerHint, driveTimer, speedTimer, respawnWait, staleCooldown, planEnd, lastChain, lastRawIds, lastTail, lastSpeedCap, prevFwdSpeed, holding, assisted, logging
   local grace, stuckT, flipT, kick
+  local crashes, replanSeq, lastDiag, lastS, lastSpeed, lastVLat, lastRoadDist
   local aggression = M.AGGRESSION
   local avoidCars = M.AVOID_CARS
   local racing = M.RACING
   local rubberBand = M.RUBBER_BAND
   local gripAssist = M.GRIP_ASSIST
   local aiParams = M.USE_AI_PARAMS
+  local boostAccel = M.BOOST_ACCEL
+  local debugDraw = M.DEBUG_DRAW
+  local params = {
+    turnForceCoef = M.TURN_FORCE,
+    edgeDist = M.EDGE_DIST,
+    awarenessForceCoef = M.AWARENESS_FORCE,
+    lookAheadKv = M.LOOK_AHEAD_KV,
+    staticFrictionCoefMult = M.FRICTION_MULT,
+  }
 
   local function reset()
-    id, state, age, track, cps, cpS = nil, 'none', 0, nil, nil, nil
+    id, state, age, track, cps, cpS, owned = nil, 'none', 0, nil, nil, nil, true
     nextCp, prev, splits, finishTime, gap = 1, nil, {}, nil, nil
     hint, playerHint, driveTimer, speedTimer, respawnWait, staleCooldown = nil, nil, 0, 0, 0, 0
     planEnd, lastChain, lastRawIds, lastTail, lastSpeedCap, prevFwdSpeed, holding, assisted = nil, nil, nil, nil, nil, nil, false, false
     logging = false
     grace, stuckT, flipT, kick = 0, 0, 0, nil
+    crashes, replanSeq, lastDiag, lastS, lastSpeed, lastVLat, lastRoadDist = 0, 0, nil, 0, 0, 0, nil
   end
   reset()
+
+  local function paramsSnippet()
+    if not aiParams then return '' end
+    return string.format(
+      'if ai.setParameters then ai.setParameters({edgeDist=%.2f, turnForceCoef=%.2f, awarenessForceCoef=%.2f, lookAheadKv=%.2f, staticFrictionCoefMult=%.2f}) end; ',
+      params.edgeDist, params.turnForceCoef, params.awarenessForceCoef, params.lookAheadKv, params.staticFrictionCoefMult)
+  end
 
   local function object()
     local find = rawget(_G, 'getObjectByID')
@@ -448,8 +483,8 @@ function M.new()
                   end
                 end
                 local endS = nodeProgress(rawIds[#rawIds], hint) or at
-                -- Near the finish, extend ~100 m past the finish node along continuing road edges
-                -- so BeamNG's AI blasts straight through the finish line instead of braking early.
+                -- Near the finish, extend ~250 m past the finish node along continuing road edges
+                -- so BeamNG's AI blasts straight through the finish line even at 200 km/h instead of braking early.
                 if at >= track.total or endS >= track.total - 35 then
                   local adj = buildLinks(nodes)
                   local seen = {}
@@ -459,8 +494,8 @@ function M.new()
                   local curN = nodes[cur]
                   local fdx, fdy = normalize(curN.pos.x - prevN.pos.x, curN.pos.y - prevN.pos.y)
                   local extra = 0
-                  for _ = 1, 5 do
-                    if extra >= 100 then break end
+                  for _ = 1, 15 do
+                    if extra >= 250 then break end
                     local nbrs = adj[cur]
                     if not nbrs then break end
                     local bestNext, bestDot, bestLen
@@ -601,6 +636,15 @@ function M.new()
     end
     if not lastChain then return end
     local tailV = M.tailSpeed(track, planEnd or s)
+    if needReplan then
+      replanSeq = replanSeq + 1
+      lastDiag = { runway = planEnd and (planEnd - s) or 0, tailV = tailV, src = src, replanSeq = replanSeq }
+    elseif lastDiag then
+      lastDiag.runway = planEnd and (planEnd - s) or 0
+      lastDiag.tailV = tailV
+    else
+      lastDiag = { runway = planEnd and (planEnd - s) or 0, tailV = tailV, src = src, replanSeq = replanSeq }
+    end
     if M.DEBUG_LOG and logging and log then
       log('I', 'earthRally', string.format(
         'rival: gap=%+.0f pSpd=%.1f rSpd=%.1f cap=%s tailV=%.0f runway=%.0f nodes=%d src=%s replan=%s',
@@ -610,9 +654,8 @@ function M.new()
     if needReplan then lastSpeedCap = cap end
     local targetSpeed = cap or M.UNLIMITED_SPEED
     local rbMode = rubberBand and 'rubberBand' or 'off'
-    local paramsArg = aiParams and string.format(
-      "if ai.setParameters then ai.setParameters({edgeDist=%.2f, turnForceCoef=%.2f, staticFrictionCoefMult=%.2f}) end; ",
-      M.EDGE_DIST, M.TURN_FORCE, M.FRICTION_MULT) or ""
+    local paramsArg = paramsSnippet()
+    local dbgArg = debugDraw ~= 'off' and (debugDrawSnippet(debugDraw) .. '; ') or ''
     command(obj, string.format(
       "local md=mapmgr and mapmgr.mapData; local wp={%s}; local ok=md and md.graph~=nil; "
         .. "if ok then for i=1,#wp do if not md.graph[wp[i]] then ok=false break end end end; "
@@ -624,9 +667,10 @@ function M.new()
         .. "ai.setAggression(%.2f); "
         .. "if ai.setAggressionMode then ai.setAggressionMode('%s') end; "
         .. "%s"
+        .. "%s"
         .. "if ai.setRacing then ai.setRacing(%s) end; _earthRallyMap=md end",
       lastChain, needReplan and 'true' or 'false', tailV, avoidCars and 'on' or 'off', aggression, targetSpeed,
-      aggression, rbMode, paramsArg, racing and 'true' or 'false'))
+      aggression, rbMode, paramsArg, dbgArg, racing and 'true' or 'false'))
   end
 
   local function applySpeed(obj, cap)
@@ -669,7 +713,7 @@ function M.new()
   -- Subtle straight-line / corner-exit acceleration boost (~10-15% power handicap).
   -- Only applies while upright, aligned (low slip), accelerating (never while braking), and under any active speed cap.
   local function applyBoost(obj, dtSim, cap)
-    if (M.BOOST_ACCEL or 0) <= 0 or dtSim <= 0 or dtSim > 0.1 then prevFwdSpeed = nil return end
+    if (boostAccel or 0) <= 0 or dtSim <= 0 or dtSim > 0.1 then prevFwdSpeed = nil return end
     if not (obj.getVelocity and obj.getDirectionVector and obj.getDirectionVectorUp and obj.applyClusterVelocityScaleAdd) then return end
     local vel = obj:getVelocity()
     local up = obj:getDirectionVectorUp()
@@ -688,7 +732,7 @@ function M.new()
       local vLat = (vel.x * rx + vel.y * ry + vel.z * rz) / rl
       if math.abs(vLat) > 2.5 then return end
     end
-    local dv = M.BOOST_ACCEL * dtSim
+    local dv = boostAccel * dtSim
     pcall(obj.applyClusterVelocityScaleAdd, obj, -1, 1, fwd.x * dv, fwd.y * dv, fwd.z * dv)
   end
 
@@ -697,10 +741,10 @@ function M.new()
     command(obj, "ai.setMode('stop')")
   end
 
-  -- Put the rival back on the route behind the player, upright and moving at the player's speed, with the
-  -- checkpoints it skipped counted as passed. Used when it is far behind, stuck or flipped.
-  local function respawn(a, obj, playerS, speed, runTime)
-    local s = math.max(0, playerS - M.RESPAWN_BEHIND_M)
+  -- Put the vehicle back on the route at targetS, upright and moving at launchSpeed, with skipped
+  -- checkpoints counted as passed. Used when far behind, stuck or flipped.
+  local function respawn(a, obj, targetS, speed, runTime)
+    local s = math.max(0, math.min(track.total, targetS))
     local pt = M.pointAt(track, s)
     local x, y = a.toGame(pt.lat, pt.lon, 0)
     local dx, dy = direction(a, track, s)
@@ -713,15 +757,17 @@ function M.new()
       quatFromDir(vec3(dx, dy, 0), vec3(0, 0, 1)), nil, nil, false, nil, true)
     if not ok then return end
     -- Launch once the reset has settled, alongside the first steer command, capped so a corner respawn is safe.
-    local launchV = math.min(M.RESPAWN_MAX_SPEED, math.max(0, tonumber(speed) or 0))
+    local launchV = owned and math.min(M.RESPAWN_MAX_SPEED, math.max(0, tonumber(speed) or 0)) or 0
     kick = launchV > 1 and { x = dx * launchV, y = dy * launchV, speed = launchV } or nil
     prev, planEnd, lastChain, lastRawIds, lastTail, lastSpeedCap, assisted, holding = nil, nil, nil, nil, nil, nil, true, false
     driveTimer, speedTimer, respawnWait, grace, stuckT, flipT = 0, 0, M.RESPAWN_SETTLE_S, M.GRACE_S, 0, 0
-    while cps[nextCp] and cpS[nextCp] <= s do
-      splits[nextCp] = runTime
-      nextCp = nextCp + 1
+    if owned then
+      while cps[nextCp] and cpS[nextCp] <= s do
+        splits[nextCp] = runTime
+        nextCp = nextCp + 1
+      end
+      if not cps[nextCp] then finishTime, state = runTime, 'finished' end
     end
-    if not cps[nextCp] then finishTime, state = runTime, 'finished' end
   end
 
   local function stuckOrFlipped(obj, dtSim)
@@ -760,7 +806,21 @@ function M.new()
       reset()
       return false, 'Could not spawn the rival: ' .. tostring(obj)
     end
-    id, state, age = obj:getID(), 'spawned', 0
+    id, state, age, owned = obj:getID(), 'spawned', 0, true
+    return true
+  end
+
+  -- Attach the AI driver directly to an existing vehicle (e.g. the player's car in Watch AI mode).
+  -- Never deletes the vehicle on despawn, and skips lead-pacing / ahead-holds since the player streams the world.
+  function self.attach(a, veh, stage, trackIn)
+    self.despawn()
+    if not (veh and veh.getID and trackIn and stage and stage.checkpoints) then
+      return false, 'Could not attach AI to vehicle.'
+    end
+    track, cps = trackIn, stage.checkpoints
+    cpS = {}
+    for i, cp in ipairs(cps) do cpS[i] = M.progress(track, cp) end
+    id, state, age, owned = veh:getID(), 'held', 0, false
     return true
   end
 
@@ -791,12 +851,33 @@ function M.new()
     local lat, lon = a.toGeo(pos.x, pos.y, pos.z)
     if not lat then return true end
     local here = { lat = lat, lon = lon }
-    local s, index = M.progress(track, here, hint)
+    local s, index, roadDist = M.progress(track, here, hint)
     hint = index
-    local playerS, pIndex = M.progress(track, playerPose, playerHint)
-    playerHint = pIndex
-    gap = playerS and s and s - playerS or nil
-    if prev then
+    lastS = s or lastS
+    lastRoadDist = roadDist
+    local vel = obj.getVelocity and obj:getVelocity()
+    local rivalSpeed = vel and math.sqrt(vel.x ^ 2 + vel.y ^ 2 + vel.z ^ 2) or 0
+    lastSpeed = rivalSpeed
+    if vel and obj.getDirectionVector and obj.getDirectionVectorUp then
+      local fwd, up = obj:getDirectionVector(), obj:getDirectionVectorUp()
+      if fwd and up then
+        local rx = fwd.y * up.z - fwd.z * up.y
+        local ry = fwd.z * up.x - fwd.x * up.z
+        local rz = fwd.x * up.y - fwd.y * up.x
+        local rl = math.sqrt(rx * rx + ry * ry + rz * rz)
+        lastVLat = rl > 1e-4 and ((vel.x * rx + vel.y * ry + vel.z * rz) / rl) or 0
+      end
+    end
+    local playerS, pIndex
+    if owned then
+      playerS, pIndex = M.progress(track, playerPose, playerHint)
+      playerHint = pIndex
+      gap = playerS and s and s - playerS or nil
+    else
+      playerS = s
+      gap = s and 0 or nil
+    end
+    if owned and prev then
       local t = 0
       while cps[nextCp] do
         local hit = stages.entry(prev, here, cps[nextCp], t)
@@ -837,37 +918,43 @@ function M.new()
     if holding then
       stuckT, flipT = 0, 0
     else
-      local rivalOnTerrain = onTerrain(a, pos.x, pos.y)
-      local offBehind = gap < 0 and (rivalOnTerrain == false or gap < -M.MAX_BEHIND_M)
-      if offBehind or stuckOrFlipped(obj, dtSim) then
-        respawn(a, obj, playerS, playerPose.speed, runTime)
+      local rivalOnTerrain = owned and onTerrain(a, pos.x, pos.y)
+      local offBehind = owned and gap < 0 and (rivalOnTerrain == false or gap < -M.MAX_BEHIND_M)
+      local crashed = stuckOrFlipped(obj, dtSim)
+      if crashed then crashes = crashes + 1 end
+      if offBehind or crashed then
+        local targetS = owned and math.max(0, playerS - M.RESPAWN_BEHIND_M) or math.max(0, s - 15)
+        respawn(a, obj, targetS, owned and playerPose.speed or 0, runTime)
         return true
       end
     end
-    local holdProbe = gap > 0 and terrainAt(a, math.min(track.total, s + M.EDGE_HOLD_M)) or nil
-    if holding then
-      local resumeProbe = gap > 0 and terrainAt(a, math.min(track.total, s + M.EDGE_RESUME_M)) or nil
-      if (resumeProbe == false) or gap > M.RESUME_AHEAD_M then
+    local cap = nil
+    if owned then
+      local holdProbe = nil
+      if gap > 0 then holdProbe = terrainAt(a, math.min(track.total, s + M.EDGE_HOLD_M)) end
+      if holding then
+        local resumeProbe = nil
+        if gap > 0 then resumeProbe = terrainAt(a, math.min(track.total, s + M.EDGE_RESUME_M)) end
+        if (resumeProbe == false) or gap > M.RESUME_AHEAD_M then
+          return true
+        end
+        holding = false
+        grace = M.GRACE_S
+        driveTimer = M.DRIVE_INTERVAL_S
+      elseif (holdProbe == false) or (gap > M.HOLD_AHEAD_M) then
+        hold(obj)
         return true
       end
-      holding = false
-      grace = M.GRACE_S
-      driveTimer = M.DRIVE_INTERVAL_S
-    elseif (holdProbe == false) or (gap > M.HOLD_AHEAD_M) then
-      hold(obj)
-      return true
+      cap = M.paceSpeed(gap, playerPose.speed)
     end
     applyGripAssist(obj, dtSim)
-    local cap = M.paceSpeed(gap, playerPose.speed)
     applyBoost(obj, dtSim, cap)
     driveTimer = driveTimer + stepReal
     speedTimer = speedTimer + stepReal
     if driveTimer >= M.DRIVE_INTERVAL_S then
       driveTimer = 0
       speedTimer = 0
-      local vel = obj.getVelocity and obj:getVelocity()
-      local rivalSpeed = vel and math.sqrt(vel.x ^ 2 + vel.y ^ 2 + vel.z ^ 2) or 0
-      steer(a, obj, s, pos, rivalSpeed, cap, playerPose.speed)
+      steer(a, obj, s, pos, rivalSpeed, cap, playerPose and playerPose.speed or rivalSpeed)
       applySpeed(obj, cap)
     elseif speedTimer >= M.SPEED_INTERVAL_S then
       speedTimer = 0
@@ -879,21 +966,24 @@ function M.new()
   function self.go()
     local obj = object()
     if state ~= 'held' or not obj then return false, 'The rival is not ready.' end
-    local ok, why = freeze(obj, false)
-    if not ok then return false, why end
+    if owned then
+      local ok, why = freeze(obj, false)
+      if not ok then return false, why end
+    end
     state, driveTimer, speedTimer, respawnWait, prev, grace = 'racing', M.DRIVE_INTERVAL_S, 0, 0, nil, M.GRACE_S
     planEnd, lastChain, lastRawIds, lastTail, lastSpeedCap, prevFwdSpeed = nil, nil, nil, nil, nil, nil
     logging = M.DEBUG_LOG
     if logging and log then
       log('I', 'earthRally', string.format(
-        'rival: race start (aggression=%.2f avoidCars=%s racing=%s rubberBand=%s gripAssist=%s)',
-        aggression, avoidCars and 'on' or 'off', tostring(racing), tostring(rubberBand), tostring(gripAssist)))
+        'rival: race start (aggression=%.2f avoidCars=%s racing=%s rubberBand=%s gripAssist=%s owned=%s)',
+        aggression, avoidCars and 'on' or 'off', tostring(racing), tostring(rubberBand), tostring(gripAssist), tostring(owned)))
     end
     command(obj, 'mapmgr.requestMap()')
+    if debugDraw ~= 'off' then command(obj, debugDrawSnippet(debugDraw)) end
     return true
   end
 
-  -- How hard the AI drives (0.3 to 1.5); applies to the running rival at once.
+  -- How hard the AI drives (0.3 to 2.0); applies to the running rival at once.
   function self.setAggression(value)
     value = tonumber(value)
     if not value or value ~= value then return false, 'Invalid aggression.' end
@@ -945,21 +1035,112 @@ function M.new()
     return true
   end
 
-  -- Whether BeamNG's raceAiParameters tuning (edgeDist, turnForceCoef, staticFrictionCoefMult) is applied.
+  -- Whether BeamNG's raceAiParameters tuning is applied.
   function self.setAiParams(value)
     if type(value) ~= 'boolean' then return false, 'Invalid AI-params setting.' end
     aiParams = value
     local obj = object()
     if obj and state == 'racing' and not holding then
       if aiParams then
-        command(obj, string.format(
-          'if ai.setParameters then ai.setParameters({edgeDist=%.2f, turnForceCoef=%.2f, staticFrictionCoefMult=%.2f}) end',
-          M.EDGE_DIST, M.TURN_FORCE, M.FRICTION_MULT))
+        command(obj, paramsSnippet())
       else
-        command(obj, 'if ai.setParameters then ai.setParameters({edgeDist=0, turnForceCoef=2, staticFrictionCoefMult=0.95}) end')
+        command(obj, 'if ai.setParameters then ai.setParameters({edgeDist=0, turnForceCoef=2, awarenessForceCoef=0.25, lookAheadKv=0.6, staticFrictionCoefMult=0.95}) end')
       end
     end
     return true
+  end
+
+  -- Live tuning for individual ai.setParameters keys and boostAccel.
+  function self.setParam(name, value)
+    local lim = PARAM_LIMITS[name]
+    if not lim then return false, 'Unknown AI parameter.' end
+    value = tonumber(value)
+    if not value or value ~= value then return false, 'Invalid parameter value.' end
+    value = math.max(lim[1], math.min(lim[2], value))
+    if name == 'boostAccel' then
+      boostAccel = value
+      return true
+    end
+    params[name] = value
+    local reenabled = not aiParams
+    if reenabled then aiParams = true end
+    local obj = object()
+    if obj and state == 'racing' and not holding then
+      if reenabled then
+        command(obj, paramsSnippet())
+      else
+        command(obj, string.format('if ai.setParameters then ai.setParameters({%s=%.2f}) end', name, value))
+      end
+    end
+    return true
+  end
+
+  -- Toggle BeamNG's in-world AI debug drawing ('off', 'trajectory', 'speeds').
+  function self.setDebugDraw(mode)
+    if not DEBUG_MODES[mode] then return false, 'Invalid debug draw mode.' end
+    debugDraw = mode
+    local obj = object()
+    if obj and (state == 'racing' or state == 'held') then
+      command(obj, debugDrawSnippet(debugDraw))
+    end
+    return true
+  end
+
+  -- Quick presets for comparing stock AI, tuned rally AI, and grip-assisted AI.
+  function self.applyPreset(name)
+    if name == 'stock' then
+      params.turnForceCoef, params.edgeDist, params.awarenessForceCoef, params.lookAheadKv, params.staticFrictionCoefMult = 2.0, 0.0, 0.25, 0.60, 0.95
+      boostAccel = 0.0
+      self.setAiParams(false)
+      self.setGripAssist(false)
+      self.setRacing(true)
+      return true
+    elseif name == 'rally' then
+      params.turnForceCoef, params.edgeDist, params.awarenessForceCoef, params.lookAheadKv, params.staticFrictionCoefMult = 3.5, 0.0, 0.25, 0.60, 1.05
+      boostAccel = 1.0
+      self.setAiParams(true)
+      self.setGripAssist(false)
+      self.setRacing(true)
+      return true
+    elseif name == 'grip' then
+      params.turnForceCoef, params.edgeDist, params.awarenessForceCoef, params.lookAheadKv, params.staticFrictionCoefMult = 3.5, 0.0, 0.25, 0.60, 1.10
+      boostAccel = 1.0
+      self.setAiParams(true)
+      self.setGripAssist(true)
+      self.setRacing(true)
+      return true
+    end
+    return false, 'Unknown AI preset.'
+  end
+
+  function self.aiConfig()
+    return {
+      aggression = aggression,
+      avoidCars = avoidCars,
+      racing = racing,
+      rubberBand = rubberBand,
+      gripAssist = gripAssist,
+      aiParams = aiParams,
+      boostAccel = boostAccel,
+      debugDraw = debugDraw,
+      turnForceCoef = params.turnForceCoef,
+      edgeDist = params.edgeDist,
+      awarenessForceCoef = params.awarenessForceCoef,
+      lookAheadKv = params.lookAheadKv,
+      staticFrictionCoefMult = params.staticFrictionCoefMult,
+    }
+  end
+
+  function self.telemetry()
+    return {
+      s = lastS,
+      speed = lastSpeed,
+      vLat = lastVLat,
+      roadDist = lastRoadDist,
+      crashes = crashes,
+      diag = lastDiag,
+      total = track and track.total or nil,
+    }
   end
 
   -- The rival's vehicle VM received a new mapmgr.mapData (stock AI drops currentRoute on map swap):
@@ -996,7 +1177,13 @@ function M.new()
   function self.despawn()
     if logging and log then log('I', 'earthRally', 'rival: race end (despawned/cancelled)') end
     local obj = object()
-    if obj and obj.delete then pcall(obj.delete, obj) end
+    if obj then
+      if owned then
+        if obj.delete then pcall(obj.delete, obj) end
+      else
+        command(obj, "ai.setMode('disabled'); if ai.setVehicleDebugMode then ai.setVehicleDebugMode({debugMode='off'}) end")
+      end
+    end
     reset()
   end
 
@@ -1005,7 +1192,11 @@ function M.new()
     for _ in pairs(splits) do done = done + 1 end
     return { state = state, checkpoints = done, splits = splits, finishTime = finishTime, gap = gap,
       holding = holding, assisted = assisted, aggression = aggression, avoidCars = avoidCars, racing = racing,
-      rubberBand = rubberBand, gripAssist = gripAssist, aiParams = aiParams, speedCap = lastSpeedCap }
+      rubberBand = rubberBand, gripAssist = gripAssist, aiParams = aiParams, speedCap = lastSpeedCap,
+      boostAccel = boostAccel, debugDraw = debugDraw, owned = owned,
+      turnForceCoef = params.turnForceCoef, edgeDist = params.edgeDist,
+      awarenessForceCoef = params.awarenessForceCoef, lookAheadKv = params.lookAheadKv,
+      staticFrictionCoefMult = params.staticFrictionCoefMult }
   end
 
   return self

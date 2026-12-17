@@ -232,7 +232,7 @@ rally.onUpdate(1, 1) -- finish respawn settle before aggression test
 T.check(rally.setAggression(0.5) and rally.status().aggression == 0.5, 'aggression is tunable')
 T.check(commands[#commands] == 'ai.setAggression(0.50)', 'aggression applies to the running rival')
 rally.setAggression(5)
-T.check(rally.status().aggression == 1.5, 'aggression is clamped')
+T.check(rally.status().aggression == 2.0, 'aggression is clamped')
 T.check(not rally.setAggression('x'), 'invalid aggression is rejected')
 T.check(rally.status().avoidCars == true, 'avoidCars defaults to on')
 T.check(rally.setAvoidCars(false) and rally.status().avoidCars == false, 'avoidCars is toggleable')
@@ -284,6 +284,46 @@ rally.onUpdate(1, 1)
 T.check(rally.race(), 'race starts before unload check')
 rally.onExtensionUnloaded()
 T.check(deleted and rally.status().race == nil, 'extension unload removes the rival')
+
+-- Watch AI mode: attaches to player car, never deletes it on cancel/unload, exposes live params & presets.
+local aitestLib = require('earthRally/aitest')
+local at = aitestLib.new()
+at.start('Test Stage', { model = 'vivace' }, { aggression = 1.0 })
+at.tick(1.0, 1.0, 20, 20, 0.5, 2.0, { runway = 250, tailV = 35, src = 'getPath', replanSeq = 1 })
+at.noteCrash()
+local sum = at.finish('finished', 42.5, { [1] = 42.5 }, 500, 500)
+T.check(sum and sum.crashes == 1 and sum.avgKmh == 72 and sum.getPathRate == 1, 'aitest records run summary')
+
+local watchRival = rival.new()
+local playerDeleted = false
+local watchCmds = {}
+local playerObj = {
+  getID = function() return 77 end,
+  delete = function() playerDeleted = true end,
+  queueLuaCommand = function(_, c) watchCmds[#watchCmds + 1] = c end,
+  getPosition = function() return vec3(0, 0, 10) end,
+  getVelocity = function() return vec3(0, 0, 0) end,
+  getDirectionVector = function() return vec3(0, 1, 0) end,
+  getDirectionVectorUp = function() return vec3(0, 0, 1) end,
+}
+_G.getObjectByID = function(id) return id == 77 and playerObj or nil end
+local stageDummy = { name = 'Watch Stage', checkpoints = { { lat = 0.004, lon = 0, radius = 20 } } }
+local trackDummy = rival.track({ { lat = 0, lon = 0 }, { lat = 0.004, lon = 0 } })
+T.check(watchRival.attach(nil, playerObj, stageDummy, trackDummy), 'watch rival attaches to player car')
+T.check(watchRival.isReady(), 'attached watch rival is immediately ready')
+T.check(watchRival.setParam('turnForceCoef', 4.0), 'setParam updates turnForceCoef')
+T.check(watchRival.setParam('boostAccel', 1.5), 'setParam updates boostAccel')
+T.check(not watchRival.setParam('invalidKey', 1.0), 'setParam rejects unknown keys')
+T.check(watchRival.setDebugDraw('trajectory'), 'setDebugDraw accepts trajectory')
+T.check(not watchRival.setDebugDraw('bogus'), 'setDebugDraw rejects bogus mode')
+T.check(watchRival.applyPreset('stock'), 'applyPreset stock succeeds')
+T.check(watchRival.aiConfig().boostAccel == 0 and watchRival.aiConfig().aiParams == false, 'stock preset clears boost and aiParams')
+T.check(watchRival.applyPreset('rally'), 'applyPreset rally succeeds')
+T.check(watchRival.aiConfig().turnForceCoef == 3.5 and watchRival.aiConfig().boostAccel == 1.0, 'rally preset sets rally defaults')
+T.check(watchRival.go(), 'watch rival go succeeds without unfreezing')
+watchRival.despawn()
+T.check(not playerDeleted, 'watch rival despawn NEVER deletes the player vehicle')
+T.check(watchCmds[#watchCmds] and watchCmds[#watchCmds]:find("ai.setMode%('disabled'%)"), 'watch rival despawn disables AI on player vehicle')
 
 print(string.format('earth rally rival: %d passed, %d failed', T.passed, T.failed))
 os.exit(T.failed == 0 and 0 or 1)
