@@ -58,6 +58,22 @@
         { "name": "Checkpoint 5", "lat": -4.723239, "lon": 55.479498, "radius": 20 },
         { "name": "Finish", "lat": -4.781450, "lon": 55.520396, "radius": 20 }
       ]
+    },
+    {
+      "name": "La Gomera 1",
+      "start": { "lat": 28.090281, "lon": -17.114618 },
+      "checkpoints": [
+        { "name": "Checkpoint 1", "lat": 28.135113, "lon": -17.199644, "radius": 20 },
+        { "name": "Checkpoint 2", "lat": 28.112525, "lon": -17.218055, "radius": 20 },
+        { "name": "Finish", "lat": 28.089396, "lon": -17.116629, "radius": 20 }
+      ]
+    },
+    {
+      "name": "Angel Crest Test",
+      "start": { "lat": 34.25556, "lon": -118.19853 },
+      "checkpoints": [
+        { "name": "Finish", "lat": 34.26852, "lon": -118.1636, "radius": 20 }
+      ]
     }
   ]
 }

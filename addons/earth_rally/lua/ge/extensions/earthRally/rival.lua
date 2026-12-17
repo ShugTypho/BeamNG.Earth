@@ -205,6 +205,7 @@ end
 function M.new()
   local self = {}
   local id, state, age, track, cps, cpS, owned
+  local label, className, pi, aggressionOffset, driveOffset
   local nextCp, prev, splits, finishTime, gap
   local hint, playerHint, driveTimer, speedTimer, respawnWait, staleCooldown, planEnd, lastChain, lastRawIds, lastTail, lastSpeedCap, prevFwdSpeed, holding, assisted, logging
   local grace, stuckT, flipT, kick
@@ -227,6 +228,7 @@ function M.new()
 
   local function reset()
     id, state, age, track, cps, cpS, owned = nil, 'none', 0, nil, nil, nil, true
+    label, className, pi, aggressionOffset, driveOffset = nil, nil, nil, 0, 0
     nextCp, prev, splits, finishTime, gap = 1, nil, {}, nil, nil
     hint, playerHint, driveTimer, speedTimer, respawnWait, staleCooldown = nil, nil, 0, 0, 0, 0
     planEnd, lastChain, lastRawIds, lastTail, lastSpeedCap, prevFwdSpeed, holding, assisted = nil, nil, nil, nil, nil, nil, false, false
@@ -235,6 +237,10 @@ function M.new()
     crashes, replanSeq, lastDiag, lastS, lastSpeed, lastVLat, lastRoadDist = 0, 0, nil, 0, 0, 0, nil
   end
   reset()
+
+  local function effectiveAggression()
+    return math.max(M.AGGRESSION_MIN, math.min(M.AGGRESSION_MAX, aggression + (aggressionOffset or 0)))
+  end
 
   local function paramsSnippet()
     if not aiParams then return '' end
@@ -654,13 +660,14 @@ function M.new()
     if needReplan then lastSpeedCap = cap end
     local targetSpeed = cap or M.UNLIMITED_SPEED
     local rbMode = rubberBand and 'rubberBand' or 'off'
+    local effAgg = effectiveAggression()
     local paramsArg = paramsSnippet()
     local dbgArg = debugDraw ~= 'off' and (debugDrawSnippet(debugDraw) .. '; ') or ''
     command(obj, string.format(
       "local md=mapmgr and mapmgr.mapData; local wp={%s}; local ok=md and md.graph~=nil; "
         .. "if ok then for i=1,#wp do if not md.graph[wp[i]] then ok=false break end end end; "
         .. "if not ok then if md and md.graph and _earthRallyMap==md then "
-        .. "obj:queueGameEngineLua('if earthRally_main and earthRally_main.onRivalStalePath then earthRally_main.onRivalStalePath() end') "
+        .. "obj:queueGameEngineLua('if earthRally_main and earthRally_main.onRivalStalePath then earthRally_main.onRivalStalePath(%s) end') "
         .. "elseif mapmgr and mapmgr.requestMap then mapmgr.requestMap() end "
         .. "elseif %s or ai.mode~='manual' or _earthRallyMap~=md then "
         .. "ai.driveUsingPath{wpTargetList=wp, wpSpeeds={[wp[#wp]]=%.1f}, driveInLane='off', avoidCars='%s', aggression=%.2f, routeSpeedMode='limit', routeSpeed=%.2f}; "
@@ -669,8 +676,8 @@ function M.new()
         .. "%s"
         .. "%s"
         .. "if ai.setRacing then ai.setRacing(%s) end; _earthRallyMap=md end",
-      lastChain, needReplan and 'true' or 'false', tailV, avoidCars and 'on' or 'off', aggression, targetSpeed,
-      aggression, rbMode, paramsArg, dbgArg, racing and 'true' or 'false'))
+      lastChain, tostring(id or ''), needReplan and 'true' or 'false', tailV, avoidCars and 'on' or 'off', effAgg, targetSpeed,
+      effAgg, rbMode, paramsArg, dbgArg, racing and 'true' or 'false'))
   end
 
   local function applySpeed(obj, cap)
@@ -781,7 +788,7 @@ function M.new()
     return stuckT >= M.STUCK_S or flipT >= M.FLIP_S
   end
 
-  function self.spawn(a, playerVeh, stage, trackIn, playerPose)
+  function self.spawn(a, playerVeh, stage, trackIn, playerPose, spec)
     self.despawn()
     track, cps = trackIn, stage.checkpoints
     local s = M.progress(track, playerPose)
@@ -790,23 +797,49 @@ function M.new()
     if not dx then reset() return false, 'Route geometry is unavailable.' end
     cpS = {}
     for i, cp in ipairs(cps) do cpS[i] = M.progress(track, cp) end
+    local slot = (spec and spec.slot) or 1
     local pos = playerVeh:getPosition()
-    local at = vec3(pos.x + dx * M.SPAWN_AHEAD_M, pos.y + dy * M.SPAWN_AHEAD_M, pos.z + 0.3)
-    local options = { pos = at, rot = quatFromDir(vec3(dx, dy, 0), vec3(0, 0, 1)),
-      autoEnterVehicle = false, vehicleName = 'earthRally_rival', config = playerVeh.partConfig }
-    local paint = rawget(_G, 'createVehiclePaint')
-    if paint then
-      local ok, value = pcall(paint, { x = 0.1, y = 0.3, z = 1, w = 1 }, { 0.3, 0.4, 0.8, 0 })
-      if ok then options.paint = value end
+    local at = vec3(pos.x + dx * M.SPAWN_AHEAD_M * slot, pos.y + dy * M.SPAWN_AHEAD_M * slot, pos.z + 0.3)
+    local sdx, sdy = dx, dy
+    if slot > 1 then
+      local gridS = math.min(track.total, s + M.SPAWN_AHEAD_M * slot)
+      local pt = M.pointAt(track, gridS)
+      local gx, gy = a.toGame(pt.lat, pt.lon, 0)
+      local gdx, gdy = direction(a, track, gridS)
+      if gx and gdx then
+        local gz = groundZ(a, gx, gy, pos.z)
+        at = vec3(gx, gy, gz + 0.5)
+        sdx, sdy = gdx, gdy
+      end
     end
-    local model = playerVeh.JBeam
-    if not model and playerVeh.getJBeamFilename then model = playerVeh:getJBeamFilename() end
+    local playerModel = playerVeh.JBeam or (playerVeh.getJBeamFilename and playerVeh:getJBeamFilename())
+    local model = (spec and spec.model) or playerModel
+    local cfg = (spec and spec.config ~= nil) and spec.config or (model == playerModel and playerVeh.partConfig or nil)
+    local vehName = slot == 1 and 'earthRally_rival' or ('earthRally_rival_' .. slot)
+    local options = { pos = at, rot = quatFromDir(vec3(sdx, sdy, 0), vec3(0, 0, 1)),
+      autoEnterVehicle = false, vehicleName = vehName, config = cfg }
+    if spec and spec.paintName then
+      options.paintName = spec.paintName
+    elseif spec and spec.paint then
+      options.paint = spec.paint
+    else
+      local paint = rawget(_G, 'createVehiclePaint')
+      if paint then
+        local ok, value = pcall(paint, { x = 0.1, y = 0.3, z = 1, w = 1 }, { 0.3, 0.4, 0.8, 0 })
+        if ok then options.paint = value end
+      end
+    end
     local ok, obj = pcall(core_vehicles.spawnNewVehicle, model, options)
     if not ok or not obj then
       reset()
       return false, 'Could not spawn the rival: ' .. tostring(obj)
     end
     id, state, age, owned = obj:getID(), 'spawned', 0, true
+    label = (spec and spec.label) or model or 'Rival'
+    className = spec and spec.className or nil
+    pi = spec and spec.pi or nil
+    aggressionOffset = (spec and spec.aggressionOffset) or 0
+    driveOffset = (spec and spec.driveOffset) or 0
     return true
   end
 
@@ -831,7 +864,7 @@ function M.new()
     if state == 'none' or state == 'lost' then return true end
     local obj = object()
     if not obj then
-      state = 'lost'
+      state, gap = 'lost', nil
       return false, 'The rival vehicle was removed.'
     end
     if state == 'spawned' then
@@ -970,13 +1003,14 @@ function M.new()
       local ok, why = freeze(obj, false)
       if not ok then return false, why end
     end
-    state, driveTimer, speedTimer, respawnWait, prev, grace = 'racing', M.DRIVE_INTERVAL_S, 0, 0, nil, M.GRACE_S
+    local startTimer = math.max(0, M.DRIVE_INTERVAL_S - (driveOffset or 0))
+    state, driveTimer, speedTimer, respawnWait, prev, grace = 'racing', startTimer, 0, 0, nil, M.GRACE_S
     planEnd, lastChain, lastRawIds, lastTail, lastSpeedCap, prevFwdSpeed = nil, nil, nil, nil, nil, nil
     logging = M.DEBUG_LOG
     if logging and log then
       log('I', 'earthRally', string.format(
         'rival: race start (aggression=%.2f avoidCars=%s racing=%s rubberBand=%s gripAssist=%s owned=%s)',
-        aggression, avoidCars and 'on' or 'off', tostring(racing), tostring(rubberBand), tostring(gripAssist), tostring(owned)))
+        effectiveAggression(), avoidCars and 'on' or 'off', tostring(racing), tostring(rubberBand), tostring(gripAssist), tostring(owned)))
     end
     command(obj, 'mapmgr.requestMap()')
     if debugDraw ~= 'off' then command(obj, debugDrawSnippet(debugDraw)) end
@@ -989,7 +1023,7 @@ function M.new()
     if not value or value ~= value then return false, 'Invalid aggression.' end
     aggression = math.max(M.AGGRESSION_MIN, math.min(M.AGGRESSION_MAX, value))
     local obj = object()
-    if obj and state == 'racing' and not holding then command(obj, string.format('ai.setAggression(%.2f)', aggression)) end
+    if obj and state == 'racing' and not holding then command(obj, string.format('ai.setAggression(%.2f)', effectiveAggression())) end
     return true
   end
 
@@ -1143,6 +1177,25 @@ function M.new()
     }
   end
 
+  -- Copy all live tuning settings from another rival instance (used when spawning extra pack rivals).
+  function self.copySettingsFrom(other)
+    if not (other and other.aiConfig) then return end
+    local c = other.aiConfig()
+    aggression = c.aggression
+    avoidCars = c.avoidCars
+    racing = c.racing
+    rubberBand = c.rubberBand
+    gripAssist = c.gripAssist
+    aiParams = c.aiParams
+    boostAccel = c.boostAccel
+    debugDraw = c.debugDraw
+    params.turnForceCoef = c.turnForceCoef
+    params.edgeDist = c.edgeDist
+    params.awarenessForceCoef = c.awarenessForceCoef
+    params.lookAheadKv = c.lookAheadKv
+    params.staticFrictionCoefMult = c.staticFrictionCoefMult
+  end
+
   -- The rival's vehicle VM received a new mapmgr.mapData (stock AI drops currentRoute on map swap):
   -- re-send the trimmed path on the next frame instead of waiting up to 1 s for the heartbeat.
   function self.onMapUpdate(vehId)
@@ -1153,7 +1206,8 @@ function M.new()
 
   -- Vehicle Lua reported that our cached chain references nodes missing from its already-synced graph.
   -- Rate-limited to 0.5 s so a transient map swap can never trigger an every-frame replan loop.
-  function self.requestReplan()
+  function self.requestReplan(vehId)
+    if vehId and id and vehId ~= id then return end
     if staleCooldown > 0 then return end
     staleCooldown = 0.5
     planEnd, lastChain, lastRawIds, lastTail = nil, nil, nil, nil
@@ -1190,7 +1244,8 @@ function M.new()
   function self.status()
     local done = 0
     for _ in pairs(splits) do done = done + 1 end
-    return { state = state, checkpoints = done, splits = splits, finishTime = finishTime, gap = gap,
+    return { id = id, state = state, checkpoints = done, splits = splits, finishTime = finishTime, gap = gap,
+      s = lastS, label = label, className = className, pi = pi,
       holding = holding, assisted = assisted, aggression = aggression, avoidCars = avoidCars, racing = racing,
       rubberBand = rubberBand, gripAssist = gripAssist, aiParams = aiParams, speedCap = lastSpeedCap,
       boostAccel = boostAccel, debugDraw = debugDraw, owned = owned,

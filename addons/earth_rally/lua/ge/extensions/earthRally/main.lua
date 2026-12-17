@@ -3,6 +3,7 @@ local stages = require('earthRally/stages')
 local startzone = require('earthRally/startzone').new()
 local scores = require('earthRally/scores').new()
 local rivalLib = require('earthRally/rival')
+local roster = require('earthRally/roster')
 local rival = rivalLib.new()
 local aitest = require('earthRally/aitest').new()
 local STAGE_FILE = '/art/earthRally/stages.json'
@@ -19,7 +20,39 @@ local markerWarning
 local penalty, splits, runBest, splitDelta, splitIndex, blockedCheckpoint = 0, {}, nil, nil, nil, false
 local scoreWarning
 local RIVAL_TIMEOUT = 20
+local rivals = {}
+local rivalCount, opponentMode = 1, 'match'
 local raceMode, watchMode, lastWatchCrashes, raceResult, rivalDelta, rivalWait, rivalNote = false, false, 0, nil, nil, 0, nil
+local standings, raceClass, racePlayerPI = nil, nil, nil
+
+local function despawnRivals()
+  local seen = {}
+  for _, r in ipairs(rivals) do
+    seen[r] = true
+    r.despawn()
+  end
+  if not seen[rival] then rival.despawn() end
+  rivals = {}
+end
+
+local function applyToRivals(fn)
+  local ok, why = fn(rival)
+  if not ok then return false, why end
+  for i = 2, #rivals do fn(rivals[i]) end
+  return true
+end
+
+local function ordinal(n)
+  if n == 1 then return '1st'
+  elseif n == 2 then return '2nd'
+  elseif n == 3 then return '3rd'
+  else return tostring(n) .. 'th' end
+end
+
+local function aggOffset(slot, total)
+  if total <= 1 then return 0 end
+  return -0.06 + (slot - 1) * (0.12 / (total - 1))
+end
 
 local function warnScore(why)
   scoreWarning = why
@@ -28,7 +61,7 @@ end
 
 local function resetResult()
   penalty, splits, runBest, splitDelta, splitIndex, blockedCheckpoint = 0, {}, nil, nil, nil, false
-  raceResult, rivalDelta, rivalNote = nil, nil, nil
+  raceResult, rivalDelta, rivalNote, standings = nil, nil, nil, nil
 end
 
 local function api()
@@ -64,7 +97,7 @@ local function cancel(reason)
   else
     aitest.cancel()
   end
-  rival.despawn()
+  despawnRivals()
   raceMode, watchMode, lastWatchCrashes = false, false, 0
   local ok, why = release()
   previous, teleportDone, teleportTime, runVehicle = nil, nil, nil, nil
@@ -172,6 +205,7 @@ local function begin(withRival, withWatch)
   resetResult()
   runBest = scores.best(stage)
   raceMode, watchMode, lastWatchCrashes, rivalWait = false, false, 0, 0
+  despawnRivals()
   if withRival or withWatch then
     local route = a.gpsRoute and a.gpsRoute()
     local track = route and rivalLib.track(route.points)
@@ -180,8 +214,27 @@ local function begin(withRival, withWatch)
       readyOk, why = false, 'The route geometry is not ready yet. Wait for the GPS route and try again.'
     elseif withWatch then
       readyOk, why = rival.attach(a, v, stage, track)
+      if readyOk then rivals = { rival } end
     else
-      readyOk, why = rival.spawn(a, v, stage, track, p)
+      local picked = roster.pick(v, rivalCount, opponentMode)
+      raceClass, racePlayerPI = picked.playerClass, picked.playerPI
+      local n = #picked.specs
+      readyOk = true
+      for i = 1, n do
+        local inst = (i == 1) and rival or rivalLib.new()
+        if i > 1 then inst.copySettingsFrom(rival) end
+        local spec = picked.specs[i]
+        spec.slot = i
+        spec.aggressionOffset = aggOffset(i, n)
+        spec.driveOffset = (i - 1) * (rivalLib.DRIVE_INTERVAL_S / n)
+        local okS, whyS = inst.spawn(a, v, stage, track, p, spec)
+        if not okS then
+          readyOk, why = false, whyS
+          despawnRivals()
+          break
+        end
+        rivals[#rivals + 1] = inst
+      end
     end
     if not readyOk then
       release()
@@ -192,7 +245,13 @@ local function begin(withRival, withWatch)
     watchMode = withWatch and true or false
   end
   state = 'countdown'
-  message = withWatch and 'AI taking over...' or (withRival and 'Placing the rival...' or 'Get ready.')
+  if withWatch then
+    message = 'AI taking over...'
+  elseif withRival then
+    message = #rivals > 1 and ('Placing ' .. #rivals .. ' rivals...') or 'Placing the rival...'
+  else
+    message = 'Get ready.'
+  end
   return true
 end
 
@@ -215,25 +274,94 @@ function M.status()
     routeReady = stage ~= nil and a ~= nil and routeReady(stage, a) or false, markerWarning = markerWarning,
     penalty = penalty, bestTime = best and best.time or nil, splitDelta = splitDelta, splitIndex = splitIndex,
     scoreWarning = scoreWarning, race = M.raceStatus(), watchMode = watchMode,
+    rivalCount = rivalCount, opponentMode = opponentMode, raceClass = raceClass, racePlayerPI = racePlayerPI,
     aggression = rs.aggression, avoidCars = rs.avoidCars, racing = rs.racing, rubberBand = rs.rubberBand,
     gripAssist = rs.gripAssist, aiParams = rs.aiParams, ai = rival.aiConfig(), aiTest = aitest.summary() }
 end
 
-function M.setAggression(value) return rival.setAggression(value) end
-function M.setAvoidCars(value) return rival.setAvoidCars(value) end
-function M.setRacing(value) return rival.setRacing(value) end
-function M.setRubberBand(value) return rival.setRubberBand(value) end
-function M.setGripAssist(value) return rival.setGripAssist(value) end
-function M.setAiParams(value) return rival.setAiParams(value) end
-function M.setParam(name, value) return rival.setParam(name, value) end
-function M.setDebugDraw(mode) return rival.setDebugDraw(mode) end
-function M.applyPreset(name) return rival.applyPreset(name) end
+function M.setAggression(value) return applyToRivals(function(r) return r.setAggression(value) end) end
+function M.setAvoidCars(value) return applyToRivals(function(r) return r.setAvoidCars(value) end) end
+function M.setRacing(value) return applyToRivals(function(r) return r.setRacing(value) end) end
+function M.setRubberBand(value) return applyToRivals(function(r) return r.setRubberBand(value) end) end
+function M.setGripAssist(value) return applyToRivals(function(r) return r.setGripAssist(value) end) end
+function M.setAiParams(value) return applyToRivals(function(r) return r.setAiParams(value) end) end
+function M.setParam(name, value) return applyToRivals(function(r) return r.setParam(name, value) end) end
+function M.setDebugDraw(mode) return applyToRivals(function(r) return r.setDebugDraw(mode) end) end
+function M.applyPreset(name) return applyToRivals(function(r) return r.applyPreset(name) end) end
+
+function M.setRivalCount(value)
+  value = tonumber(value)
+  if not value or value ~= math.floor(value) then return false, 'Invalid rival count.' end
+  rivalCount = math.max(1, math.min(roster.MAX_RIVALS, value))
+  return true
+end
+
+function M.setOpponentMode(mode)
+  if not roster.MODES[mode] then return false, 'Invalid opponent mode.' end
+  opponentMode = mode
+  return true
+end
+
+local function buildStandings(playerTime)
+  local listOut = {}
+  listOut[#listOut + 1] = {
+    name = 'You',
+    isPlayer = true,
+    finished = playerTime ~= nil,
+    finishTime = playerTime,
+    gap = 0,
+    className = raceClass,
+    pi = racePlayerPI and math.floor(racePlayerPI + 0.5) or nil,
+  }
+  for i, r in ipairs(rivals) do
+    local rs = r.status()
+    local isLost = rs.state == 'lost'
+    listOut[#listOut + 1] = {
+      name = rs.label or ('Rival #' .. i),
+      isPlayer = false,
+      finished = rs.finishTime ~= nil,
+      lost = isLost,
+      finishTime = rs.finishTime,
+      gap = isLost and nil or rs.gap,
+      className = rs.className,
+      pi = rs.pi and math.floor(rs.pi + 0.5) or nil,
+    }
+  end
+  table.sort(listOut, function(a, b)
+    if a.finished ~= b.finished then return a.finished end
+    if a.finished and b.finished then return a.finishTime < b.finishTime end
+    if a.lost ~= b.lost then return not a.lost end
+    return (a.gap or -math.huge) > (b.gap or -math.huge)
+  end)
+  return listOut
+end
 
 function M.raceStatus()
   if not raceMode and not raceResult then return nil end
   local r = rival.status()
+  local activeCount = #rivals
+  local pos, aheadGap, behindGap = 1, nil, nil
+  if raceMode and activeCount > 0 then
+    for _, inst in ipairs(rivals) do
+      local rs = inst.status()
+      if rs.state ~= 'lost' then
+        if rs.finishTime ~= nil or (rs.gap and rs.gap > 0) then
+          pos = pos + 1
+        end
+        if rs.finishTime == nil and rs.gap then
+          if rs.gap > 0 then
+            if not aheadGap or rs.gap < aheadGap then aheadGap = rs.gap end
+          elseif rs.gap < 0 then
+            if not behindGap or rs.gap > behindGap then behindGap = rs.gap end
+          end
+        end
+      end
+    end
+  end
   return { active = raceMode, state = r.state, checkpoints = r.checkpoints, gap = r.gap, holding = r.holding,
-    speedCap = r.speedCap, finishTime = r.finishTime, delta = rivalDelta, result = raceResult, note = rivalNote }
+    speedCap = r.speedCap, finishTime = r.finishTime, delta = rivalDelta, result = raceResult, note = rivalNote,
+    count = activeCount, position = pos, total = activeCount + 1, aheadGap = aheadGap, behindGap = behindGap,
+    standings = standings }
 end
 
 function M.onBeamNGEarthTeleported()
@@ -246,18 +374,28 @@ end
 
 function M.onBeamNGEarthRebased(info)
   previous = nil
-  rival.rebased()
+  for _, r in ipairs(rivals) do r.rebased() end
+  if #rivals == 0 then rival.rebased() end
   if info and info.purpose == 'teleport' and (state == 'countdown' or state == 'running') then
     cancel('Stage cancelled: vehicle teleported.')
   end
 end
 
 function M.onBeamNGEarthContentChanged(info)
-  if info and info.kinds and info.kinds.graph then rival.graphChanged() end
+  if info and info.kinds and info.kinds.graph then
+    for _, r in ipairs(rivals) do r.graphChanged() end
+    if #rivals == 0 then rival.graphChanged() end
+  end
 end
 
-function M.onVehicleMapmgrUpdate(id) rival.onMapUpdate(id) end
-function M.onRivalStalePath() rival.requestReplan() end
+function M.onVehicleMapmgrUpdate(id)
+  for _, r in ipairs(rivals) do r.onMapUpdate(id) end
+  if #rivals == 0 then rival.onMapUpdate(id) end
+end
+function M.onRivalStalePath(vehId)
+  for _, r in ipairs(rivals) do r.requestReplan(vehId) end
+  if #rivals == 0 then rival.requestReplan(vehId) end
+end
 
 function M.onVehicleSwitched(oldId, newId)
   if runVehicle and oldId == runVehicle and newId ~= oldId then cancel('Stage cancelled: vehicle changed.') end
@@ -318,12 +456,20 @@ function M.onUpdate(dtReal, dtSim)
     return
   end
   if state == 'countdown' then
-    if raceMode and not rival.isReady() then
-      local okR, whyR = rival.update(a, dtReal, dtSim, nil, 0)
-      rivalWait = rivalWait + math.max(0, dtReal or 0)
-      if not okR then cancel('Stage cancelled: ' .. whyR) return end
-      if rivalWait > RIVAL_TIMEOUT then cancel('Stage cancelled: the rival did not load.') return end
-      return
+    if raceMode then
+      local allReady = true
+      for _, r in ipairs(rivals) do
+        if not r.isReady() then
+          allReady = false
+          local okR, whyR = r.update(a, dtReal, dtSim, nil, 0)
+          if not okR then cancel('Stage cancelled: ' .. whyR) return end
+        end
+      end
+      if not allReady then
+        rivalWait = rivalWait + math.max(0, dtReal or 0)
+        if rivalWait > RIVAL_TIMEOUT then cancel('Stage cancelled: the rival did not load.') return end
+        return
+      end
     end
     countdown = math.max(0, countdown - dtSim)
     if countdown == 0 then
@@ -331,14 +477,16 @@ function M.onUpdate(dtReal, dtSim)
       if not p or p.camera then cancel('Stage cancelled: vehicle position unavailable.') return end
       local ok, why = release()
       if not ok then
-        rival.despawn()
+        despawnRivals()
         raceMode, watchMode, lastWatchCrashes = false, false, 0
         state, message = 'idle', why .. ' Press Cancel to retry.'
         return
       end
       if raceMode or watchMode then
-        local okR, whyR = rival.go()
-        if not okR then cancel('Stage cancelled: ' .. whyR) return end
+        for _, r in ipairs(rivals) do
+          local okR, whyR = r.go()
+          if not okR then cancel('Stage cancelled: ' .. whyR) return end
+        end
       end
       if watchMode then
         local model = v.JBeam or (v.getJBeamFilename and v:getJBeamFilename())
@@ -354,8 +502,10 @@ function M.onUpdate(dtReal, dtSim)
   local beforeTime = elapsed
   elapsed = elapsed + dtSim
   if raceMode or watchMode then
-    local okR, whyR = rival.update(a, dtReal, dtSim, p, beforeTime)
-    if not okR then rivalNote = whyR end
+    for _, r in ipairs(rivals) do
+      local okR, whyR = r.update(a, dtReal, dtSim, p, beforeTime)
+      if not okR then rivalNote = whyR end
+    end
     if watchMode then
       local tel = rival.telemetry()
       while tel.crashes > lastWatchCrashes do
@@ -403,7 +553,7 @@ function M.onUpdate(dtReal, dtSim)
         if watchMode then
           local tel = rival.telemetry()
           aitest.finish('finished', splitTime, splits, tel.s, tel.total)
-          rival.despawn()
+          despawnRivals()
           watchMode, lastWatchCrashes = false, 0
           local saved = not aitest.summary().warning
           message = saved and string.format('AI finished in %.2f s (saved to telemetry).', splitTime)
@@ -411,15 +561,32 @@ function M.onUpdate(dtReal, dtSim)
           return
         end
         if raceMode then
-          local rs = rival.status()
-          if rs.finishTime then
-            local diff = splitTime - rs.finishTime
-            raceResult = diff < 0 and string.format('You beat the rival by %.2f s.', -diff)
-              or string.format('The rival won by %.2f s.', diff)
+          standings = buildStandings(splitTime)
+          if #rivals <= 1 then
+            local rs = rival.status()
+            if rs.finishTime then
+              local diff = splitTime - rs.finishTime
+              raceResult = diff < 0 and string.format('You beat the rival by %.2f s.', -diff)
+                or string.format('The rival won by %.2f s.', diff)
+            else
+              raceResult = 'You won: the rival had not finished.'
+            end
           else
-            raceResult = 'You won: the rival had not finished.'
+            local myPos = 1
+            for i, row in ipairs(standings) do
+              if row.isPlayer then myPos = i break end
+            end
+            if myPos == 1 then
+              raceResult = string.format('Finished 1st / %d!', #standings)
+            else
+              local leader = standings[1]
+              local diff = leader and leader.finishTime and (splitTime - leader.finishTime) or nil
+              raceResult = diff
+                and string.format('Finished %s / %d (+%.2f s behind %s).', ordinal(myPos), #standings, diff, leader.name)
+                or string.format('Finished %s / %d.', ordinal(myPos), #standings)
+            end
           end
-          rival.despawn()
+          despawnRivals()
           raceMode = false
         end
         local ok, why, newBest = scores.record(list[selected], splitTime, splits)
@@ -445,7 +612,7 @@ function M.onExtensionLoaded()
 end
 function M.onExtensionUnloaded()
   aitest.cancel()
-  rival.despawn()
+  despawnRivals()
   startzone.clear()
   raceMode, watchMode, lastWatchCrashes = false, false, 0
   local ok, why = release()

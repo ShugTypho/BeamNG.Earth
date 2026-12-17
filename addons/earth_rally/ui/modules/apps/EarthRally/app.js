@@ -20,18 +20,33 @@ angular.module('beamng.apps')
         '<div ng-if="data.state === \'countdown\'">Starting in {{ data.countdown }}</div>' +
         '<div ng-if="data.state === \'running\'">Checkpoint {{ data.nextCheckpoint }} / {{ data.checkpointCount }}</div>' +
         '<div ng-if="data.watchMode" style="color:#7dd3fc">Watching AI &middot; crashes: {{ data.aiTest.crashes || 0 }}</div>' +
-        '<div ng-if="data.race.active && data.race.state === \'racing\'">Rival: ' +
+        '<div ng-if="data.race.active && data.race.count > 1" style="font-weight:bold">' +
+          'Pos {{ data.race.position }} / {{ data.race.total }}' +
+          '<span ng-if="data.race.aheadGap != null"> &middot; {{ formatGap(data.race.aheadGap) }}</span>' +
+          '<span ng-if="data.race.behindGap != null"> &middot; {{ formatGap(data.race.behindGap) }}</span>' +
+        '</div>' +
+        '<div ng-if="data.race.active && !(data.race.count > 1) && data.race.state === \'racing\'">Rival: ' +
           '{{ data.race.holding ? "waiting for you" : formatGap(data.race.gap) }}' +
           '<span ng-if="!data.race.holding && data.race.speedCap != null"> &middot; cap {{ formatSpeed(data.race.speedCap) }}</span>' +
           ' &middot; checkpoint {{ data.race.checkpoints }} / {{ data.checkpointCount }}</div>' +
-        '<div ng-if="data.race.active && data.race.state === \'finished\'">Rival finished: {{ formatTime(data.race.finishTime) }}</div>' +
-        '<div ng-if="data.race.active && data.race.delta != null">Checkpoint vs rival: {{ formatDelta(data.race.delta) }}</div>' +
+        '<div ng-if="data.race.active && !(data.race.count > 1) && data.race.state === \'finished\'">Rival finished: {{ formatTime(data.race.finishTime) }}</div>' +
+        '<div ng-if="data.race.active && !(data.race.count > 1) && data.race.delta != null">Checkpoint vs rival: {{ formatDelta(data.race.delta) }}</div>' +
         '<div ng-if="data.race.result" style="font-weight:bold">{{ data.race.result }}</div>' +
+        '<div ng-if="data.race.standings && data.race.standings.length > 2" style="margin:4px 0;font-size:12px">' +
+          '<div ng-repeat="row in data.race.standings track by $index" ng-style="row.isPlayer ? {\'font-weight\':\'bold\',\'color\':\'#7dd3fc\'} : {}">' +
+            '{{ $index + 1 }}. {{ row.name }}<span ng-if="row.className"> [{{ row.className }}]</span>: ' +
+            '{{ row.finished ? formatTime(row.finishTime) : (row.lost ? "DNF" : (row.gap != null ? formatGap(row.gap) : "racing")) }}' +
+          '</div>' +
+        '</div>' +
         '<div ng-if="data.race.note" style="color:#ffcb60">{{ data.race.note }}</div>' +
         '<div style="margin:5px 0;min-height:32px">{{ error || displayMessage() }}</div>' +
         '<div ng-if="data.markerWarning" style="color:#ffcb60">{{ data.markerWarning }}</div>' +
         '<div ng-if="data.scoreWarning" style="color:#ffcb60">{{ data.scoreWarning }}</div>' +
         '<div ng-if="data.aiTest && data.aiTest.warning" style="color:#ffcb60">{{ data.aiTest.warning }}</div>' +
+        '<div>Rivals: <button ng-click="setRivalCount(-1)" ng-disabled="busy || active">-</button> ' +
+          '{{ data.rivalCount || 1 }} ' +
+          '<button ng-click="setRivalCount(1)" ng-disabled="busy || active">+</button> ' +
+          '<button ng-click="cycleOpponentMode()" ng-disabled="busy || active">{{ opponentModeLabel() }}</button></div>' +
         '<div>Rival aggression: <button ng-click="setAggression(-0.1)" ng-disabled="busy">-</button> ' +
           '{{ (data.aggression != null ? data.aggression : 1.0) | number:1 }} ' +
           '<button ng-click="setAggression(0.1)" ng-disabled="busy">+</button></div>' +
@@ -52,6 +67,7 @@ angular.module('beamng.apps')
             '<button ng-click="applyPreset(\'stock\')" ng-disabled="busy">Stock</button> ' +
             '<button ng-click="applyPreset(\'rally\')" ng-disabled="busy">Rally</button> ' +
             '<button ng-click="applyPreset(\'grip\')" ng-disabled="busy">Grip</button></div>' +
+          '<div ng-style="data.aiParams === false ? {\'opacity\':0.45} : {}">' +
           '<div>Turn force: <button ng-click="stepParam(\'turnForceCoef\', -0.25)" ng-disabled="busy">-</button> ' +
             '{{ aiParam(\'turnForceCoef\', 3.5) | number:2 }} ' +
             '<button ng-click="stepParam(\'turnForceCoef\', 0.25)" ng-disabled="busy">+</button></div>' +
@@ -67,6 +83,7 @@ angular.module('beamng.apps')
           '<div>Awareness: <button ng-click="stepParam(\'awarenessForceCoef\', -0.05)" ng-disabled="busy">-</button> ' +
             '{{ aiParam(\'awarenessForceCoef\', 0.25) | number:2 }} ' +
             '<button ng-click="stepParam(\'awarenessForceCoef\', 0.05)" ng-disabled="busy">+</button></div>' +
+          '</div>' +
           '<div>Boost (m/s&sup2;): <button ng-click="stepParam(\'boostAccel\', -0.25)" ng-disabled="busy">-</button> ' +
             '{{ aiParam(\'boostAccel\', 1.0) | number:2 }} ' +
             '<button ng-click="stepParam(\'boostAccel\', 0.25)" ng-disabled="busy">+</button></div>' +
@@ -109,6 +126,7 @@ angular.module('beamng.apps')
       }
       var DEBUG_MODES = ['off', 'trajectory', 'speeds']
       var PRESETS = ['stock', 'rally', 'grip']
+      var OPPONENT_MODES = ['match', 'mirror', 'D', 'C', 'B', 'A', 'S', 'X']
       function time(seconds) {
         var cs = Math.floor(Math.max(0, Number(seconds) || 0) * 100)
         var minutes = Math.floor(cs / 6000)
@@ -180,6 +198,23 @@ angular.module('beamng.apps')
       }
       scope.action = function (method) {
         if (['teleport', 'start', 'race', 'watch', 'cancel', 'reload'].indexOf(method) !== -1) call(method)
+      }
+      scope.setRivalCount = function (step) {
+        var current = scope.data.rivalCount != null ? Number(scope.data.rivalCount) : 1
+        var next = Math.max(1, Math.min(5, Math.floor(current + step)))
+        if (isFinite(next)) call('setRivalCount', next)
+      }
+      scope.opponentModeLabel = function () {
+        var mode = scope.data.opponentMode || 'match'
+        if (mode === 'match') return 'Match Class'
+        if (mode === 'mirror') return 'Mirror Car'
+        return 'Class ' + mode
+      }
+      scope.cycleOpponentMode = function () {
+        var current = scope.data.opponentMode || 'match'
+        var idx = OPPONENT_MODES.indexOf(current)
+        var next = OPPONENT_MODES[(idx + 1) % OPPONENT_MODES.length]
+        call('setOpponentMode', '"' + next + '"')
       }
       scope.setAggression = function (step) {
         var current = scope.data.aggression != null ? Number(scope.data.aggression) : 1.0

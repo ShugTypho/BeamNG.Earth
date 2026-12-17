@@ -325,5 +325,53 @@ watchRival.despawn()
 T.check(not playerDeleted, 'watch rival despawn NEVER deletes the player vehicle')
 T.check(watchCmds[#watchCmds] and watchCmds[#watchCmds]:find("ai.setMode%('disabled'%)"), 'watch rival despawn disables AI on player vehicle')
 
+-- Roster opponent picker: PI matching, drag/police exclusion, distinct models, mirror fallback.
+local roster = require('earthRally/roster')
+local prevCV, prevPerf = _G.core_vehicles, _G.gameplay_vehiclePerformance
+_G.core_vehicles = {
+  getModelList = function()
+    return {
+      models = {
+        { key = 'vivace', Type = 'Car', Name = 'Cherrier Vivace' },
+        { key = 'sunburst', Type = 'Car', Name = 'Hirochi Sunburst' },
+        { key = 'etk800', Type = 'Car', Name = 'ETK 800' },
+        { key = 'us_semi', Type = 'Truck', Name = 'Gavril T-Series' },
+      }
+    }
+  end,
+  getModel = function(k)
+    local map = {
+      vivace = { model = { Name = 'Cherrier Vivace' }, configs = {
+        { key = 'asphalt_SQ', Configuration = 'Rally', ['Config Type'] = 'Factory' },
+      }},
+      sunburst = { model = { Name = 'Hirochi Sunburst', paints = { Red = {} } }, configs = {
+        { key = 'sport_RS', Configuration = 'Sport RS', ['Config Type'] = 'Factory', ['Performance Data'] = { brakingG = 1.05 } },
+        { key = 'drag', Configuration = 'Drag', ['Config Type'] = 'Drag', ['Performance Data'] = { brakingG = 0.7 } },
+        { key = 'police', Configuration = 'Police', ['Config Type'] = 'Police' },
+      }},
+      etk800 = { model = { Name = 'ETK 800', paints = { Silver = {} } }, configs = {
+        { key = 'ttsport', Configuration = 'ttSport', ['Config Type'] = 'Factory', ['Performance Data'] = { brakingG = 1.02 } },
+      }},
+    }
+    return map[k]
+  end,
+}
+_G.gameplay_vehiclePerformance = {
+  getClassFromVehId = function() return { class = { name = 'A' }, performanceIndex = 75 } end,
+  getClassFromConfig = function(m, c)
+    local pi = { ['vivace/asphalt_SQ'] = 75, ['sunburst/sport_RS'] = 74, ['sunburst/drag'] = 76, ['etk800/ttsport'] = 78 }
+    local v = pi[m .. '/' .. c]
+    return v and { class = { name = 'A' }, performanceIndex = v } or nil
+  end,
+}
+local picked = roster.pick({ getID = function() return 77 end, JBeam = 'vivace', partConfig = 'vehicles/vivace/asphalt_SQ.pc' }, 2, 'match')
+T.check(#picked.specs == 2, 'roster picks requested number of opponents')
+T.check(picked.specs[1].model ~= picked.specs[2].model, 'roster picks distinct car models')
+T.check(picked.specs[1].config ~= 'drag' and picked.specs[2].config ~= 'drag', 'roster excludes drag configs')
+T.check(picked.specs[1].config ~= 'police' and picked.specs[2].config ~= 'police', 'roster excludes police configs')
+local mirror = roster.pick({ getID = function() return 77 end, JBeam = 'vivace', partConfig = 'vehicles/vivace/asphalt_SQ.pc' }, 3, 'mirror')
+T.check(#mirror.specs == 3 and mirror.specs[1].model == 'vivace' and mirror.specs[3].model == 'vivace', 'mirror mode clones player model')
+_G.core_vehicles, _G.gameplay_vehiclePerformance = prevCV, prevPerf
+
 print(string.format('earth rally rival: %d passed, %d failed', T.passed, T.failed))
 os.exit(T.failed == 0 and 0 or 1)
