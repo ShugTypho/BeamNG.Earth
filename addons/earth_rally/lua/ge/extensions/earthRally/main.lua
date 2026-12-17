@@ -4,6 +4,7 @@ local startzone = require('earthRally/startzone').new()
 local scores = require('earthRally/scores').new()
 local rivalLib = require('earthRally/rival')
 local rival = rivalLib.new()
+local aitest = require('earthRally/aitest').new()
 local STAGE_FILE = '/art/earthRally/stages.json'
 local COUNTDOWN = 3
 local TELEPORT_TIMEOUT = 180
@@ -18,7 +19,7 @@ local markerWarning
 local penalty, splits, runBest, splitDelta, splitIndex, blockedCheckpoint = 0, {}, nil, nil, nil, false
 local scoreWarning
 local RIVAL_TIMEOUT = 20
-local raceMode, raceResult, rivalDelta, rivalWait, rivalNote = false, nil, nil, 0, nil
+local raceMode, watchMode, lastWatchCrashes, raceResult, rivalDelta, rivalWait, rivalNote = false, false, 0, nil, nil, 0, nil
 
 local function warnScore(why)
   scoreWarning = why
@@ -57,8 +58,14 @@ local function release()
 end
 
 local function cancel(reason)
+  if watchMode and state == 'running' then
+    local tel = rival.telemetry()
+    aitest.finish('cancelled', elapsed, splits, tel.s, tel.total)
+  else
+    aitest.cancel()
+  end
   rival.despawn()
-  raceMode = false
+  raceMode, watchMode, lastWatchCrashes = false, false, 0
   local ok, why = release()
   previous, teleportDone, teleportTime, runVehicle = nil, nil, nil, nil
   state = 'idle'
@@ -143,7 +150,7 @@ function M.teleport()
   return true
 end
 
-local function begin(withRival)
+local function begin(withRival, withWatch)
   if state ~= 'ready' and state ~= 'finished' then return false, 'Teleport to the stage start first.' end
   local a, why = api()
   if not a then return false, why end
@@ -164,30 +171,34 @@ local function begin(withRival)
   countdown, elapsed, nextCheckpoint, previous = COUNTDOWN, 0, 1, nil
   resetResult()
   runBest = scores.best(stage)
-  raceMode, rivalWait = false, 0
-  if withRival then
+  raceMode, watchMode, lastWatchCrashes, rivalWait = false, false, 0, 0
+  if withRival or withWatch then
     local route = a.gpsRoute and a.gpsRoute()
     local track = route and rivalLib.track(route.points)
-    local spawned
+    local readyOk
     if not track then
-      spawned, why = false, 'The route geometry is not ready yet. Wait for the GPS route and try again.'
+      readyOk, why = false, 'The route geometry is not ready yet. Wait for the GPS route and try again.'
+    elseif withWatch then
+      readyOk, why = rival.attach(a, v, stage, track)
     else
-      spawned, why = rival.spawn(a, v, stage, track, p)
+      readyOk, why = rival.spawn(a, v, stage, track, p)
     end
-    if not spawned then
+    if not readyOk then
       release()
       runVehicle = nil
       return false, why
     end
-    raceMode = true
+    raceMode = withRival and true or false
+    watchMode = withWatch and true or false
   end
   state = 'countdown'
-  message = withRival and 'Placing the rival...' or 'Get ready.'
+  message = withWatch and 'AI taking over...' or (withRival and 'Placing the rival...' or 'Get ready.')
   return true
 end
 
-function M.start() return begin(false) end
-function M.race() return begin(true) end
+function M.start() return begin(false, false) end
+function M.race() return begin(true, false) end
+function M.watch() return begin(false, true) end
 
 function M.cancel() return cancel('Stage cancelled.') end
 
@@ -197,14 +208,15 @@ function M.status()
   local stage = list[selected]
   local a = api()
   local best = stage and scores.best(stage)
+  local rs = rival.status()
   return { stages = names, selected = selected, state = state, message = message, elapsed = elapsed + penalty,
     countdown = math.ceil(countdown), nextCheckpoint = nextCheckpoint,
     checkpointCount = stage and #stage.checkpoints or 0, held = heldId ~= nil,
     routeReady = stage ~= nil and a ~= nil and routeReady(stage, a) or false, markerWarning = markerWarning,
     penalty = penalty, bestTime = best and best.time or nil, splitDelta = splitDelta, splitIndex = splitIndex,
-    scoreWarning = scoreWarning, race = M.raceStatus(), aggression = rival.status().aggression,
-    avoidCars = rival.status().avoidCars, racing = rival.status().racing, rubberBand = rival.status().rubberBand,
-    gripAssist = rival.status().gripAssist, aiParams = rival.status().aiParams }
+    scoreWarning = scoreWarning, race = M.raceStatus(), watchMode = watchMode,
+    aggression = rs.aggression, avoidCars = rs.avoidCars, racing = rs.racing, rubberBand = rs.rubberBand,
+    gripAssist = rs.gripAssist, aiParams = rs.aiParams, ai = rival.aiConfig(), aiTest = aitest.summary() }
 end
 
 function M.setAggression(value) return rival.setAggression(value) end
@@ -213,6 +225,9 @@ function M.setRacing(value) return rival.setRacing(value) end
 function M.setRubberBand(value) return rival.setRubberBand(value) end
 function M.setGripAssist(value) return rival.setGripAssist(value) end
 function M.setAiParams(value) return rival.setAiParams(value) end
+function M.setParam(name, value) return rival.setParam(name, value) end
+function M.setDebugDraw(mode) return rival.setDebugDraw(mode) end
+function M.applyPreset(name) return rival.applyPreset(name) end
 
 function M.raceStatus()
   if not raceMode and not raceResult then return nil end
@@ -317,15 +332,20 @@ function M.onUpdate(dtReal, dtSim)
       local ok, why = release()
       if not ok then
         rival.despawn()
-        raceMode = false
+        raceMode, watchMode, lastWatchCrashes = false, false, 0
         state, message = 'idle', why .. ' Press Cancel to retry.'
         return
       end
-      if raceMode then
+      if raceMode or watchMode then
         local okR, whyR = rival.go()
         if not okR then cancel('Stage cancelled: ' .. whyR) return end
       end
-      state, message, elapsed, previous = 'running', 'Go!', 0, p
+      if watchMode then
+        local model = v.JBeam or (v.getJBeamFilename and v:getJBeamFilename())
+        aitest.start(list[selected] and list[selected].name, { model = model, config = v.partConfig }, rival.aiConfig())
+        lastWatchCrashes = 0
+      end
+      state, message, elapsed, previous = 'running', watchMode and 'Watching AI...' or 'Go!', 0, p
     end
     return
   end
@@ -333,25 +353,35 @@ function M.onUpdate(dtReal, dtSim)
   if not p or p.camera then cancel('Stage cancelled: vehicle position unavailable.') return end
   local beforeTime = elapsed
   elapsed = elapsed + dtSim
-  if raceMode then
+  if raceMode or watchMode then
     local okR, whyR = rival.update(a, dtReal, dtSim, p, beforeTime)
     if not okR then rivalNote = whyR end
+    if watchMode then
+      local tel = rival.telemetry()
+      while tel.crashes > lastWatchCrashes do
+        aitest.noteCrash()
+        lastWatchCrashes = lastWatchCrashes + 1
+      end
+      aitest.tick(dtSim, elapsed, tel.s, tel.speed, tel.vLat, tel.roadDist, tel.diag)
+    end
   end
   if previous then
-    local travel = stages.distance(previous, p)
-    local limit = math.max(20, math.max(previous.speed or 0, p.speed or 0) * dtSim * 3 + 10)
-    if travel > limit then
-      penalty = penalty + JUMP_PENALTY
-      local checkpoint = list[selected].checkpoints[nextCheckpoint]
-      blockedCheckpoint = stages.distance(p, checkpoint) <= (checkpoint.radius or 20)
-      previous, message = p, 'Position jump: 30-second penalty.'
-      return
-    end
-    if blockedCheckpoint then
-      local checkpoint = list[selected].checkpoints[nextCheckpoint]
-      if stages.distance(p, checkpoint) > (checkpoint.radius or 20) then blockedCheckpoint = false end
-      previous = p
-      return
+    if not watchMode then
+      local travel = stages.distance(previous, p)
+      local limit = math.max(20, math.max(previous.speed or 0, p.speed or 0) * dtSim * 3 + 10)
+      if travel > limit then
+        penalty = penalty + JUMP_PENALTY
+        local checkpoint = list[selected].checkpoints[nextCheckpoint]
+        blockedCheckpoint = stages.distance(p, checkpoint) <= (checkpoint.radius or 20)
+        previous, message = p, 'Position jump: 30-second penalty.'
+        return
+      end
+      if blockedCheckpoint then
+        local checkpoint = list[selected].checkpoints[nextCheckpoint]
+        if stages.distance(p, checkpoint) > (checkpoint.radius or 20) then blockedCheckpoint = false end
+        previous = p
+        return
+      end
     end
     local t = 0
     local checkpoints = list[selected].checkpoints
@@ -370,6 +400,16 @@ function M.onUpdate(dtReal, dtSim)
       nextCheckpoint = nextCheckpoint + 1
       if nextCheckpoint > #checkpoints then
         elapsed, state, message, previous = beforeTime + dtSim * hit, 'finished', 'Stage finished!', nil
+        if watchMode then
+          local tel = rival.telemetry()
+          aitest.finish('finished', splitTime, splits, tel.s, tel.total)
+          rival.despawn()
+          watchMode, lastWatchCrashes = false, 0
+          local saved = not aitest.summary().warning
+          message = saved and string.format('AI finished in %.2f s (saved to telemetry).', splitTime)
+            or string.format('AI finished in %.2f s.', splitTime)
+          return
+        end
         if raceMode then
           local rs = rival.status()
           if rs.finishTime then
@@ -404,9 +444,10 @@ function M.onExtensionLoaded()
   M.reload()
 end
 function M.onExtensionUnloaded()
+  aitest.cancel()
   rival.despawn()
   startzone.clear()
-  raceMode = false
+  raceMode, watchMode, lastWatchCrashes = false, false, 0
   local ok, why = release()
   if not ok and log then log('E', 'earthRally', why) end
 end

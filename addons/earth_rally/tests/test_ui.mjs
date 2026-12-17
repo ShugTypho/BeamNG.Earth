@@ -109,6 +109,33 @@ snapshot.aiParams = false
 intervalCallback()
 scope.toggleAiParams()
 assert.ok(calls.some(code => code.includes('e.setAiParams(true)')))
+assert.match(factory().template, /action\('watch'\)/)
+scope.action('watch')
+assert.ok(calls.some(code => code.includes('e.watch()')))
+scope.toggleAiLab()
+assert.equal(scope.showAiLab, true)
+snapshot.ai = {
+  turnForceCoef: 3.5, edgeDist: 0.0, awarenessForceCoef: 0.25,
+  lookAheadKv: 0.6, staticFrictionCoefMult: 1.05, boostAccel: 1.0, debugDraw: 'off'
+}
+intervalCallback()
+scope.stepParam('turnForceCoef', 0.25)
+assert.ok(calls.some(code => code.includes('e.setParam("turnForceCoef", 3.75)')))
+scope.stepParam('boostAccel', -0.25)
+assert.ok(calls.some(code => code.includes('e.setParam("boostAccel", 0.75)')))
+scope.stepParam('notARealParam', 1)
+assert.ok(!calls.some(code => code.includes('notARealParam')))
+scope.cycleDebugDraw()
+assert.ok(calls.some(code => code.includes('e.setDebugDraw("trajectory")')))
+snapshot.ai.debugDraw = 'trajectory'
+intervalCallback()
+assert.equal(scope.debugDrawLabel(), 'Trajectory')
+scope.cycleDebugDraw()
+assert.ok(calls.some(code => code.includes('e.setDebugDraw("speeds")')))
+scope.applyPreset('stock')
+assert.ok(calls.some(code => code.includes('e.applyPreset("stock")')))
+scope.applyPreset('evil')
+assert.ok(!calls.some(code => code.includes('e.applyPreset("evil")')))
 scope.action('start();evil')
 assert.ok(!calls.some(code => code.includes('evil')))
 scope.selectStage(99)

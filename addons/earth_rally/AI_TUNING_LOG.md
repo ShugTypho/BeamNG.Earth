@@ -60,15 +60,22 @@ Checked directly against installed `lua/vehicle/ai.lua`, `lua/ge/map.lua`, and `
 - **Added HUD toggles:** **Rubberband**, **Grip assist**, **AI skill params**, and live `cap XX km/h` readout.
 - **In-game A/B milestone:** 4-run Angeles Crest test + full 4-minute CA1 run at `aggression = 1.0` with zero U-turns and zero crashes.
 
-### 3. Post-review P0 fixes & competitive tuning (Uncommitted — current working copy)
+### 3. Post-review P0 fixes & competitive tuning (`a9099f442`)
 - **3D target `z` (`groundZ`):** `pathGraph` and fallback sampler now pass `groundHeight(tx, ty)` to `map.findClosestRoad` instead of the rival's `pos.z` (fixes mountain-grade distance rejections).
 - **Same-frame map-swap recovery:** Hooked `onVehicleMapmgrUpdate(id)` in `main.lua` so the rival re-sends its forward-trimmed path on the next frame after a `mapmgr.mapData` swap instead of waiting up to 1 s.
 - **Throttled stale-path replan (`onRivalStalePath`):** Fires only when `_earthRallyMap == md` (already synced) and rate-limited to `0.5 s` in GE so it never loops during a 1-frame map sync.
 - **`map.getPath` hardening:** Re-enabled `cutOffDrivability = 0.5, dirMult = 1e4` with an every-node `<= 50 m` GPS corridor check (wider than 35 m so tight OSM bends aren't falsely rejected).
-- **Past-finish path extension:** Extends ~100 m (up to 5 forward edges) past the Finish node so the AI doesn't run out of waypoints before crossing the finish line.
+- **Past-finish path extension:** Extends ~250 m (up to 15 forward edges; bumped from 100 m / 5 edges after Angeles Crest 193 km/h telemetry showed braking ~100 m before finish) past the Finish node so the AI crosses the finish line flat-out.
 - **Respawn safety:** Skips respawn when `groundHeight` is `nil` or not `'terrain'` (prevents dropping underground on high-altitude stages).
 - **Hold / terrain-edge fixes:** Set default lead pacing to `300–360 m` (hold at `400 m` / resume `380 m`), added `'terrain'`/`'land'` safety guard at `EDGE_HOLD_M = 90 m` / `EDGE_RESUME_M = 120 m` (before the `60 m` clipped navgraph edge), added `grace = M.GRACE_S` on resume from hold, and respawned trailing rivals immediately if they leave `'terrain'`.
 - **No-grip-hack default + boost:** Set `GRIP_ASSIST = false`, `USE_AI_PARAMS = true` with racing-line tuning (`edgeDist = 0.0`, `turnForceCoef = 3.5`, `staticFrictionCoefMult = 1.05`; Off restores stock `0 / 2 / 0.95`), and added `BOOST_ACCEL = 1.0 m/s²` straight/exit acceleration boost.
+
+### 4. Watch AI Mode, Live AI Lab & Telemetry Recorder (Current working copy)
+- **Watch AI mode (`rival.attach` + `main.watch`):** Attaches `rival.lua`'s streaming navgraph driver directly to the player's own vehicle (`owned = false`). Because the player vehicle drives BeamNG.Earth's terrain/navgraph streaming, lead-pacing and ahead-holds are bypassed, and the AI drives full-pace along the entire stage while you observe from any camera.
+  - On cancel, finish, or unload, `rival.despawn()` never deletes an unowned vehicle — it sends `ai.setMode('disabled')` and turns off debug drawing so manual control is cleanly restored.
+  - Watch AI runs skip the 30 s jump penalty (so crash recoveries don't penalize) and never pollute personal bests in `scores.lua`.
+- **Live AI Lab (`app.js` + `rival.setParam` / `setDebugDraw` / `applyPreset`):** Collapsible HUD panel exposing live steppers for all 5 `ai.setParameters` keys (`turnForceCoef`, `edgeDist`, `lookAheadKv`, `staticFrictionCoefMult`, `awarenessForceCoef`), `boostAccel`, `aggression` (raised cap to `2.0` to match `editor/aiTests.lua`), in-world `ai.setVehicleDebugMode` (`Off` / `Trajectory` / `Speeds`), and one-click presets (`Stock`, `Rally`, `Grip`).
+- **Automatic run telemetry (`aitest.lua`):** Records every Watch AI run (config, stage, vehicle, finish/cancel reason, avg/max km/h, crashes, off-road seconds, `getPath` hit rate, and 1 Hz time-series) to `/settings/earthRally-ai-runs.json` (last 20 runs) and displays the last-run summary in the AI Lab panel.
 
 ---
 
