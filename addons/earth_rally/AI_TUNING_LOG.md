@@ -70,12 +70,17 @@ Checked directly against installed `lua/vehicle/ai.lua`, `lua/ge/map.lua`, and `
 - **Hold / terrain-edge fixes:** Set default lead pacing to `300–360 m` (hold at `400 m` / resume `380 m`), added `'terrain'`/`'land'` safety guard at `EDGE_HOLD_M = 90 m` / `EDGE_RESUME_M = 120 m` (before the `60 m` clipped navgraph edge), added `grace = M.GRACE_S` on resume from hold, and respawned trailing rivals immediately if they leave `'terrain'`.
 - **No-grip-hack default + boost:** Set `GRIP_ASSIST = false`, `USE_AI_PARAMS = true` with racing-line tuning (`edgeDist = 0.0`, `turnForceCoef = 3.5`, `staticFrictionCoefMult = 1.05`; Off restores stock `0 / 2 / 0.95`), and added `BOOST_ACCEL = 1.0 m/s²` straight/exit acceleration boost.
 
-### 4. Watch AI Mode, Live AI Lab & Telemetry Recorder (Current working copy)
+### 4. Watch AI Mode, Live AI Lab & Telemetry Recorder (`895e9d421`)
 - **Watch AI mode (`rival.attach` + `main.watch`):** Attaches `rival.lua`'s streaming navgraph driver directly to the player's own vehicle (`owned = false`). Because the player vehicle drives BeamNG.Earth's terrain/navgraph streaming, lead-pacing and ahead-holds are bypassed, and the AI drives full-pace along the entire stage while you observe from any camera.
   - On cancel, finish, or unload, `rival.despawn()` never deletes an unowned vehicle — it sends `ai.setMode('disabled')` and turns off debug drawing so manual control is cleanly restored.
   - Watch AI runs skip the 30 s jump penalty (so crash recoveries don't penalize) and never pollute personal bests in `scores.lua`.
 - **Live AI Lab (`app.js` + `rival.setParam` / `setDebugDraw` / `applyPreset`):** Collapsible HUD panel exposing live steppers for all 5 `ai.setParameters` keys (`turnForceCoef`, `edgeDist`, `lookAheadKv`, `staticFrictionCoefMult`, `awarenessForceCoef`), `boostAccel`, `aggression` (raised cap to `2.0` to match `editor/aiTests.lua`), in-world `ai.setVehicleDebugMode` (`Off` / `Trajectory` / `Speeds`), and one-click presets (`Stock`, `Rally`, `Grip`).
 - **Automatic run telemetry (`aitest.lua`):** Records every Watch AI run (config, stage, vehicle, finish/cancel reason, avg/max km/h, crashes, off-road seconds, `getPath` hit rate, and 1 Hz time-series) to `/settings/earthRally-ai-runs.json` (last 20 runs) and displays the last-run summary in the AI Lab panel.
+
+### 5. Multi-Rival Races & PI Class Balancing (Current working copy)
+- **Opponent picker (`roster.lua`):** Uses BeamNG's `gameplay_vehiclePerformance` (Performance Index + classes `D/C/B/A/S/X`) and `core_vehicles` to pick up to 5 distinct car models matching the player's PI (`±6`, widening to `±12` / same class), excluding trucks/buses/police/drag/drift/derby/crawler configs and low-braking (`brakingG < 0.85`) builds, with random factory paints and a `Mirror Car` / manual class selector in the HUD.
+- **Multi-rival fleet (`rival.lua` + `main.lua`):** Supports `1–5` rivals spawned single-file along the route centerline at `8 m` intervals, staggered `driveTimer` offsets so `map.getPath` ticks spread across frames, subtle per-rival aggression spread (`-0.06` to `+0.06`) for natural pack racing, `vehId`-scoped `onRivalStalePath` / `onVehicleMapmgrUpdate`, live `Pos X / N` + ahead/behind gaps, and a finish standings table.
+- **Telemetry spike clamp (`aitest.lua`):** Ignores >150 m/s 1-frame teleport/crash velocity spikes when tracking `maxSpeed` / `avgSpeed`.
 
 ---
 

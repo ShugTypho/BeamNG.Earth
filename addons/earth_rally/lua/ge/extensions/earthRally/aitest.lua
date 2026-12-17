@@ -43,7 +43,7 @@ function M.new()
   function self.tick(dtSim, runTime, s, speed, vLat, roadDist, diag)
     if not active then return end
     local dt = math.max(0, dtSim or 0)
-    if dt > 0 and speed then
+    if dt > 0 and speed and speed <= 150 then
       active.speedSum = active.speedSum + speed * dt
       active.speedTime = active.speedTime + dt
       if speed > active.maxSpeed then active.maxSpeed = speed end
