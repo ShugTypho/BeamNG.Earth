@@ -6,9 +6,11 @@ angular.module('beamng.apps')
       'background:rgba(10,12,16,.88);color:white;overflow:auto;">' +
         '<strong>Earth Rally</strong>' +
         '<button style="display:block;width:100%;margin:8px 0;text-align:left" ng-click="toggleStages()" ' +
-          'ng-disabled="busy || active || !stages.length" aria-haspopup="true" aria-expanded="{{stageMenuOpen}}">' +
+          'ng-disabled="busy || active" aria-haspopup="true" aria-expanded="{{stageMenuOpen}}">' +
           '{{ selectedStageName() }} &#9662;</button>' +
-        '<div ng-if="stageMenuOpen" style="max-height:100px;overflow:auto">' +
+        '<div ng-if="stageMenuOpen" style="max-height:120px;overflow:auto">' +
+          '<button style="display:block;width:100%;text-align:left" ng-click="selectStage(0)">' +
+            '{{ gpsStageLabel() }}</button>' +
           '<button style="display:block;width:100%;text-align:left" ng-repeat="s in stages track by s.index" ' +
             'ng-click="selectStage(s.index)">{{ s.name }}</button>' +
         '</div>' +
@@ -43,72 +45,68 @@ angular.module('beamng.apps')
         '<div ng-if="data.markerWarning" style="color:#ffcb60">{{ data.markerWarning }}</div>' +
         '<div ng-if="data.scoreWarning" style="color:#ffcb60">{{ data.scoreWarning }}</div>' +
         '<div ng-if="data.aiTest && data.aiTest.warning" style="color:#ffcb60">{{ data.aiTest.warning }}</div>' +
-        '<div>Rivals: <button ng-click="setRivalCount(-1)" ng-disabled="busy || active">-</button> ' +
-          '{{ data.rivalCount || 1 }} ' +
-          '<button ng-click="setRivalCount(1)" ng-disabled="busy || active">+</button> ' +
-          '<button ng-click="cycleOpponentMode()" ng-disabled="busy || active">{{ opponentModeLabel() }}</button></div>' +
-        '<div>Rival aggression: <button ng-click="setAggression(-0.1)" ng-disabled="busy">-</button> ' +
-          '{{ (data.aggression != null ? data.aggression : 1.0) | number:1 }} ' +
-          '<button ng-click="setAggression(0.1)" ng-disabled="busy">+</button></div>' +
-        '<div>Avoid cars: <button ng-click="toggleAvoidCars()" ng-disabled="busy">' +
-          '{{ data.avoidCars !== false ? \'On\' : \'Off\' }}</button></div>' +
-        '<div>Race mode: <button ng-click="toggleRacing()" ng-disabled="busy">' +
-          '{{ data.racing !== false ? \'On\' : \'Off\' }}</button></div>' +
-        '<div>Rubberband: <button ng-click="toggleRubberBand()" ng-disabled="busy">' +
-          '{{ data.rubberBand ? \'On\' : \'Off\' }}</button></div>' +
-        '<div>Grip assist: <button ng-click="toggleGripAssist()" ng-disabled="busy">' +
-          '{{ data.gripAssist ? \'On\' : \'Off\' }}</button></div>' +
-        '<div>Racing line: <button ng-click="toggleRacingLine()" ng-disabled="busy">' +
-          '{{ data.racingLine ? \'On\' : \'Off\' }}</button></div>' +
-        '<div>AI skill params: <button ng-click="toggleAiParams()" ng-disabled="busy">' +
-          '{{ data.aiParams !== false ? \'On\' : \'Off\' }}</button> ' +
-          '<button ng-click="toggleAiLab()">{{ showAiLab ? \'Hide AI Lab\' : \'AI Lab\' }}</button></div>' +
-        '<div ng-if="showAiLab" style="margin:6px 0;padding:6px;border:1px solid rgba(255,255,255,.2);font-size:12px">' +
-          '<div>Debug draw: <button ng-click="cycleDebugDraw()" ng-disabled="busy">{{ debugDrawLabel() }}</button></div>' +
-          '<div style="margin:4px 0">Preset: ' +
-            '<button ng-click="applyPreset(\'stock\')" ng-disabled="busy">Stock</button> ' +
-            '<button ng-click="applyPreset(\'rally\')" ng-disabled="busy">Rally</button> ' +
-            '<button ng-click="applyPreset(\'grip\')" ng-disabled="busy">Grip</button></div>' +
-          '<div ng-style="data.aiParams === false ? {\'opacity\':0.45} : {}">' +
-          '<div>Turn force: <button ng-click="stepParam(\'turnForceCoef\', -0.25)" ng-disabled="busy">-</button> ' +
-            '{{ aiParam(\'turnForceCoef\', 3.5) | number:2 }} ' +
-            '<button ng-click="stepParam(\'turnForceCoef\', 0.25)" ng-disabled="busy">+</button></div>' +
-          '<div>Edge dist: <button ng-click="stepParam(\'edgeDist\', -0.25)" ng-disabled="busy">-</button> ' +
-            '{{ aiParam(\'edgeDist\', 0.0) | number:2 }} ' +
-            '<button ng-click="stepParam(\'edgeDist\', 0.25)" ng-disabled="busy">+</button></div>' +
-          '<div>Look-ahead Kv: <button ng-click="stepParam(\'lookAheadKv\', -0.05)" ng-disabled="busy">-</button> ' +
-            '{{ aiParam(\'lookAheadKv\', 0.6) | number:2 }} ' +
-            '<button ng-click="stepParam(\'lookAheadKv\', 0.05)" ng-disabled="busy">+</button></div>' +
-          '<div>Friction mult: <button ng-click="stepParam(\'staticFrictionCoefMult\', -0.05)" ng-disabled="busy">-</button> ' +
-            '{{ aiParam(\'staticFrictionCoefMult\', 1.05) | number:2 }} ' +
-            '<button ng-click="stepParam(\'staticFrictionCoefMult\', 0.05)" ng-disabled="busy">+</button></div>' +
-          '<div>Awareness: <button ng-click="stepParam(\'awarenessForceCoef\', -0.05)" ng-disabled="busy">-</button> ' +
-            '{{ aiParam(\'awarenessForceCoef\', 0.25) | number:2 }} ' +
-            '<button ng-click="stepParam(\'awarenessForceCoef\', 0.05)" ng-disabled="busy">+</button></div>' +
-          '</div>' +
-          '<div>Boost (m/s&sup2;): <button ng-click="stepParam(\'boostAccel\', -0.25)" ng-disabled="busy">-</button> ' +
-            '{{ aiParam(\'boostAccel\', 1.0) | number:2 }} ' +
-            '<button ng-click="stepParam(\'boostAccel\', 0.25)" ng-disabled="busy">+</button></div>' +
-          '<div>Line margin (m): <button ng-click="stepParam(\'lineMargin\', -0.10)" ng-disabled="busy">-</button> ' +
-            '{{ aiParam(\'lineMargin\', 0.25) | number:2 }} ' +
-            '<button ng-click="stepParam(\'lineMargin\', 0.10)" ng-disabled="busy">+</button></div>' +
-          '<div ng-if="data.aiTest && data.aiTest.last" style="margin-top:6px;color:#cbd5e1">' +
-            'Last AI run ({{ data.aiTest.last.reason }}): ' +
-            '{{ data.aiTest.last.avgKmh }} avg / {{ data.aiTest.last.maxKmh }} max km/h &middot; ' +
-            '{{ data.aiTest.last.crashes }} crashes &middot; ' +
-            '{{ data.aiTest.last.offRoadS }}s off-road &middot; ' +
-            '{{ (data.aiTest.last.getPathRate * 100) | number:0 }}% getPath' +
+        '<div style="margin:2px 0;font-size:12px;color:#cbd5e1">' +
+          'Mode: {{ rivalCount() === 0 ? \'Time Trial\' : rivalCount() + (rivalCount() === 1 ? \' Rival\' : \' Rivals\') + \' (\' + opponentModeLabel() + \')\' }}' +
+        '</div>' +
+        '<div style="margin:4px 0">' +
+          '<button ng-click="action(\'teleport\')" ng-disabled="busy || active || !canTeleport()">Teleport</button> ' +
+          '<button ng-click="action(\'start\')" ng-disabled="busy || !canStart()">Start</button> ' +
+          '<button ng-click="action(\'cancel\')" ng-disabled="busy || (!active && !data.held)">Cancel</button> ' +
+          '<button ng-click="toggleAiMenu()">{{ showAiMenu ? \'Hide AI Menu\' : \'AI Menu\' }}</button>' +
+        '</div>' +
+        '<div ng-if="showAiMenu" style="margin:6px 0;padding:6px;border:1px solid rgba(255,255,255,.2);font-size:12px">' +
+          '<div>Rivals: <button ng-click="setRivalCount(-1)" ng-disabled="busy || active">-</button> ' +
+            '{{ rivalCount() === 0 ? \'0 (Time Trial)\' : rivalCount() }} ' +
+            '<button ng-click="setRivalCount(1)" ng-disabled="busy || active">+</button> ' +
+            '<button ng-click="cycleOpponentMode()" ng-disabled="busy || active || rivalCount() === 0">{{ opponentModeLabel() }}</button></div>' +
+          '<div style="margin:4px 0"><button ng-click="action(\'watch\')" ng-disabled="busy || !canStart()">Watch AI</button></div>' +
+          '<div>Rival aggression: <button ng-click="setAggression(-0.1)" ng-disabled="busy">-</button> ' +
+            '{{ (data.aggression != null ? data.aggression : 1.0) | number:1 }} ' +
+            '<button ng-click="setAggression(0.1)" ng-disabled="busy">+</button></div>' +
+          '<div>Straight agg bonus: <button ng-click="stepParam(\'aggStraightBonus\', -0.05)" ng-disabled="busy">-</button> ' +
+            '{{ aiParam(\'aggStraightBonus\', 0.35) | number:2 }} ' +
+            '<button ng-click="stepParam(\'aggStraightBonus\', 0.05)" ng-disabled="busy">+</button></div>' +
+          '<div>Avoid cars: <button ng-click="toggleAvoidCars()" ng-disabled="busy">' +
+            '{{ data.avoidCars !== false ? \'On\' : \'Off\' }}</button></div>' +
+          '<div>Racing line: <button ng-click="toggleRacingLine()" ng-disabled="busy">' +
+            '{{ data.racingLine ? \'On\' : \'Off\' }}</button></div>' +
+          '<div>AI skill params: <button ng-click="toggleAiParams()" ng-disabled="busy">' +
+            '{{ data.aiParams !== false ? \'On\' : \'Off\' }}</button> ' +
+            '<button ng-click="toggleAiLab()">{{ showAiLab ? \'Hide AI Lab\' : \'AI Lab\' }}</button></div>' +
+          '<div ng-if="showAiLab" style="margin:6px 0;padding:6px;border:1px solid rgba(255,255,255,.15);font-size:12px">' +
+            '<div>Debug draw: <button ng-click="cycleDebugDraw()" ng-disabled="busy">{{ debugDrawLabel() }}</button></div>' +
+            '<div style="margin:4px 0">Preset: ' +
+              '<button ng-click="applyPreset(\'stock\')" ng-disabled="busy">Stock</button> ' +
+              '<button ng-click="applyPreset(\'rally\')" ng-disabled="busy">Rally</button></div>' +
+            '<div ng-style="data.aiParams === false ? {\'opacity\':0.45} : {}">' +
+            '<div>Turn force: <button ng-click="stepParam(\'turnForceCoef\', -0.25)" ng-disabled="busy">-</button> ' +
+              '{{ aiParam(\'turnForceCoef\', 3.5) | number:2 }} ' +
+              '<button ng-click="stepParam(\'turnForceCoef\', 0.25)" ng-disabled="busy">+</button></div>' +
+            '<div>Edge dist: <button ng-click="stepParam(\'edgeDist\', -0.25)" ng-disabled="busy">-</button> ' +
+              '{{ aiParam(\'edgeDist\', 0.0) | number:2 }} ' +
+              '<button ng-click="stepParam(\'edgeDist\', 0.25)" ng-disabled="busy">+</button></div>' +
+            '<div>Look-ahead Kv: <button ng-click="stepParam(\'lookAheadKv\', -0.05)" ng-disabled="busy">-</button> ' +
+              '{{ aiParam(\'lookAheadKv\', 0.6) | number:2 }} ' +
+              '<button ng-click="stepParam(\'lookAheadKv\', 0.05)" ng-disabled="busy">+</button></div>' +
+            '<div>Friction mult: <button ng-click="stepParam(\'staticFrictionCoefMult\', -0.05)" ng-disabled="busy">-</button> ' +
+              '{{ aiParam(\'staticFrictionCoefMult\', 1.05) | number:2 }} ' +
+              '<button ng-click="stepParam(\'staticFrictionCoefMult\', 0.05)" ng-disabled="busy">+</button></div>' +
+            '<div>Awareness: <button ng-click="stepParam(\'awarenessForceCoef\', -0.05)" ng-disabled="busy">-</button> ' +
+              '{{ aiParam(\'awarenessForceCoef\', 0.25) | number:2 }} ' +
+              '<button ng-click="stepParam(\'awarenessForceCoef\', 0.05)" ng-disabled="busy">+</button></div>' +
+            '</div>' +
+            '<div>Line margin (m): <button ng-click="stepParam(\'lineMargin\', -0.10)" ng-disabled="busy">-</button> ' +
+              '{{ aiParam(\'lineMargin\', 0.25) | number:2 }} ' +
+              '<button ng-click="stepParam(\'lineMargin\', 0.10)" ng-disabled="busy">+</button></div>' +
+            '<div ng-if="data.aiTest && data.aiTest.last" style="margin-top:6px;color:#cbd5e1">' +
+              'Last AI run ({{ data.aiTest.last.reason }}): ' +
+              '{{ data.aiTest.last.avgKmh }} avg / {{ data.aiTest.last.maxKmh }} max km/h &middot; ' +
+              '{{ data.aiTest.last.crashes }} crashes &middot; ' +
+              '{{ data.aiTest.last.offRoadS }}s off-road &middot; ' +
+              '{{ (data.aiTest.last.getPathRate * 100) | number:0 }}% getPath' +
+            '</div>' +
           '</div>' +
         '</div>' +
-        '<button ng-click="action(\'teleport\')" ng-disabled="busy || active || !stages.length">Teleport</button> ' +
-        '<button ng-click="action(\'start\')" ng-disabled="busy || !data.routeReady || ' +
-          '(data.state !== \'ready\' && data.state !== \'finished\')">Start</button> ' +
-        '<button ng-click="action(\'race\')" ng-disabled="busy || !data.routeReady || ' +
-          '(data.state !== \'ready\' && data.state !== \'finished\')">Race</button> ' +
-        '<button ng-click="action(\'watch\')" ng-disabled="busy || !data.routeReady || ' +
-          '(data.state !== \'ready\' && data.state !== \'finished\')">Watch AI</button> ' +
-        '<button ng-click="action(\'cancel\')" ng-disabled="busy || (!active && !data.held)">Cancel</button> ' +
-        '<button ng-click="action(\'reload\')" ng-disabled="busy || active || data.held">Reload stages</button>' +
       '</div>',
     replace: true,
     link: function (scope) {
@@ -118,6 +116,7 @@ angular.module('beamng.apps')
       scope.error = ''
       scope.busy = false
       scope.stageMenuOpen = false
+      scope.showAiMenu = false
       scope.showAiLab = false
       var polling = false
       var revision = 0
@@ -127,11 +126,11 @@ angular.module('beamng.apps')
         awarenessForceCoef: [0, 2],
         lookAheadKv: [0.3, 1.0],
         staticFrictionCoefMult: [0.75, 1.5],
-        boostAccel: [0, 3],
         lineMargin: [0.0, 1.5],
+        aggStraightBonus: [0.1, 0.9],
       }
       var DEBUG_MODES = ['off', 'trajectory', 'speeds']
-      var PRESETS = ['stock', 'rally', 'grip']
+      var PRESETS = ['stock', 'rally']
       var OPPONENT_MODES = ['match', 'mirror', 'D', 'C', 'B', 'A', 'S', 'X']
       function time(seconds) {
         var cs = Math.floor(Math.max(0, Number(seconds) || 0) * 100)
@@ -184,8 +183,29 @@ angular.module('beamng.apps')
         })
       }
       scope.displayMessage = function () {
+        if (scope.data.gpsMode && !scope.data.held && (scope.data.state === 'idle' || scope.data.state === 'ready')) {
+          var msg = scope.data.message || ''
+          var isDefault = !msg || msg === 'Plot a route on the map, stop, then press Start.' ||
+            msg === 'Waiting for the GPS route. Check the map for errors.'
+          if (scope.data.state === 'ready' && scope.data.routeReady) return 'GPS route ready. Stop, then press Start.'
+          if (isDefault) {
+            return scope.data.routeReady
+              ? 'GPS route ready. Stop, then press Start.'
+              : 'Plot a route on the map, stop, then press Start.'
+          }
+          return msg
+        }
         if (scope.data.state === 'ready' && scope.data.routeReady) return 'GPS route ready. Stop at the start, then press Start.'
         return scope.data.message || ''
+      }
+      scope.canTeleport = function () {
+        if (scope.data.canTeleport != null) return !!scope.data.canTeleport
+        return !scope.data.gpsMode && scope.stages.length > 0
+      }
+      scope.canStart = function () {
+        if (!scope.data.routeReady || scope.data.held) return false
+        if (scope.data.gpsMode) return scope.data.state === 'idle' || scope.data.state === 'ready' || scope.data.state === 'finished'
+        return scope.data.state === 'ready' || scope.data.state === 'finished'
       }
       function call(method, arg) {
         scope.busy = true
@@ -203,11 +223,17 @@ angular.module('beamng.apps')
         })
       }
       scope.action = function (method) {
-        if (['teleport', 'start', 'race', 'watch', 'cancel', 'reload'].indexOf(method) !== -1) call(method)
+        if (['teleport', 'start', 'watch', 'cancel'].indexOf(method) !== -1) call(method)
+      }
+      scope.toggleAiMenu = function () {
+        scope.showAiMenu = !scope.showAiMenu
+      }
+      scope.rivalCount = function () {
+        return scope.data.rivalCount != null ? Number(scope.data.rivalCount) : 0
       }
       scope.setRivalCount = function (step) {
-        var current = scope.data.rivalCount != null ? Number(scope.data.rivalCount) : 1
-        var next = Math.max(1, Math.min(5, Math.floor(current + step)))
+        var current = scope.rivalCount()
+        var next = Math.max(0, Math.min(5, Math.floor(current + step)))
         if (isFinite(next)) call('setRivalCount', next)
       }
       scope.opponentModeLabel = function () {
@@ -229,15 +255,6 @@ angular.module('beamng.apps')
       }
       scope.toggleAvoidCars = function () {
         call('setAvoidCars', scope.data.avoidCars === false ? 'true' : 'false')
-      }
-      scope.toggleRacing = function () {
-        call('setRacing', scope.data.racing === false ? 'true' : 'false')
-      }
-      scope.toggleRubberBand = function () {
-        call('setRubberBand', scope.data.rubberBand ? 'false' : 'true')
-      }
-      scope.toggleGripAssist = function () {
-        call('setGripAssist', scope.data.gripAssist ? 'false' : 'true')
       }
       scope.toggleAiParams = function () {
         call('setAiParams', scope.data.aiParams === false ? 'true' : 'false')
@@ -275,16 +292,20 @@ angular.module('beamng.apps')
       scope.applyPreset = function (name) {
         if (PRESETS.indexOf(name) !== -1) call('applyPreset', '"' + name + '"')
       }
+      scope.gpsStageLabel = function () {
+        return scope.data.gpsName ? ('Current GPS: ' + scope.data.gpsName) : 'Current GPS Route'
+      }
       scope.selectedStageName = function () {
+        if (scope.data.gpsMode || scope.selected === 0) return scope.gpsStageLabel()
         var selected = scope.stages[Number(scope.selected) - 1]
         return selected ? selected.name : 'Select a stage'
       }
       scope.toggleStages = function () {
-        if (!scope.busy && !scope.active && scope.stages.length) scope.stageMenuOpen = !scope.stageMenuOpen
+        if (!scope.busy && !scope.active) scope.stageMenuOpen = !scope.stageMenuOpen
       }
       scope.selectStage = function (index) {
         var n = Number(index)
-        if (!scope.busy && !scope.active && isFinite(n) && Math.floor(n) === n && n > 0 && n <= scope.stages.length) {
+        if (!scope.busy && !scope.active && isFinite(n) && Math.floor(n) === n && n >= 0 && n <= scope.stages.length) {
           scope.stageMenuOpen = false
           call('select', n)
         }

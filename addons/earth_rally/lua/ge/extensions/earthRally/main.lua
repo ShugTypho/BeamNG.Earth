@@ -16,12 +16,13 @@ local JUMP_PENALTY = 30
 local list, selected, state, message = {}, 1, 'idle', ''
 local elapsed, countdown, nextCheckpoint, previous = 0, 0, 1, nil
 local teleportTime, teleportDone, heldId, runVehicle
+local alignPending, adhocStage, adhocTeleported, activeStage = false, nil, false, nil
 local markerWarning
 local penalty, splits, runBest, splitDelta, splitIndex, blockedCheckpoint = 0, {}, nil, nil, nil, false
 local scoreWarning
 local RIVAL_TIMEOUT = 20
 local rivals = {}
-local rivalCount, opponentMode = 1, 'match'
+local rivalCount, opponentMode = 0, 'match'
 local raceMode, watchMode, lastWatchCrashes, raceResult, rivalDelta, rivalWait, rivalNote = false, false, 0, nil, nil, 0, nil
 local standings, raceClass, racePlayerPI = nil, nil, nil
 
@@ -101,6 +102,7 @@ local function cancel(reason)
   raceMode, watchMode, lastWatchCrashes = false, false, 0
   local ok, why = release()
   previous, teleportDone, teleportTime, runVehicle = nil, nil, nil, nil
+  alignPending, adhocTeleported = false, false
   state = 'idle'
   message = ok and reason or (reason .. ' ' .. why .. ' Press Cancel to retry.')
   if not ok and log then log('E', 'earthRally', why) end
@@ -130,6 +132,97 @@ local function routeReady(stage, a)
   return true
 end
 
+local function gpsRouteReady(a)
+  if adhocTeleported and adhocStage then return routeReady(adhocStage, a) end
+  local current = a.gps and a.gps()
+  if not (current and not current.planning and (current.routeVersion or 0) > 0) then return false end
+  local rt = a.gpsRoute and a.gpsRoute()
+  return rt ~= nil and type(rt.points) == 'table' and #rt.points >= 2
+end
+
+local function buildGpsStage(a, p)
+  local current = a.gps and a.gps()
+  if not (current and not current.planning and (current.routeVersion or 0) > 0) then
+    return nil, nil, 'Plot a GPS route on the map first.'
+  end
+  local rt = a.gpsRoute and a.gpsRoute()
+  local track = rt and rivalLib.track(rt.points)
+  if not track or track.total < 50 then
+    return nil, nil, 'The GPS route is too short or not ready yet.'
+  end
+  local curS = rivalLib.progress(track, p) or 0
+  local rem = track.total - curS
+  if rem < 50 then
+    return nil, nil, 'Already at the GPS destination. Plot a new route or teleport to retry.'
+  end
+  local checkpoints = {}
+  local inter = math.min(4, math.floor(rem / 2000))
+  for i = 1, inter do
+    local pt = rivalLib.pointAt(track, curS + rem * i / (inter + 1))
+    checkpoints[#checkpoints + 1] = { lat = pt.lat, lon = pt.lon, radius = 30, name = 'Checkpoint ' .. i }
+  end
+  local fin = track.pts[#track.pts]
+  checkpoints[#checkpoints + 1] = { lat = fin.lat, lon = fin.lon, radius = 30, name = current.name or 'Finish' }
+  local label = (type(current.name) == 'string' and current.name ~= '') and ('GPS: ' .. current.name) or 'GPS: Custom Route'
+  return {
+    name = label,
+    start = { lat = p.lat, lon = p.lon },
+    checkpoints = checkpoints,
+    adhoc = true,
+  }, track
+end
+
+local function alignVehicleToRoute(a, v, stage, p)
+  local rt = a.gpsRoute and a.gpsRoute()
+  local track = rt and rivalLib.track(rt.points)
+  if not track or track.total < 10 then return false end
+  local s = rivalLib.progress(track, p) or 0
+  if s > START_RADIUS then s = 0 end
+  local pt = rivalLib.pointAt(track, s)
+  if stages.distance(pt, stage.start) > START_RADIUS - 5 then return false end
+  local x, y = a.toGame(pt.lat, pt.lon, 0)
+  local dx, dy = rivalLib.direction(a, track, s)
+  local teleporter = rawget(_G, 'spawn')
+  if not (x and dx and teleporter and teleporter.safeTeleport) then return false end
+  local z, rayTop, rayLen = p.z or 0, (p.z or 0) + 2.5, 10
+  if a.groundHeight then
+    local g, kind = a.groundHeight(x, y)
+    if kind and kind ~= 'terrain' then return false end
+    if type(g) == 'number' and g == g and math.abs(g) < math.huge then
+      if p.z and p.z > g + 2 then
+        z, rayTop, rayLen = p.z, p.z + 2, math.max(15, (p.z - g) + 4)
+      else
+        z, rayTop, rayLen = g, g + 2.5, 10
+      end
+    end
+  end
+  local ray = rawget(_G, 'castRayStatic')
+  if ray then
+    local okR, hit = pcall(ray, vec3(x, y, rayTop), vec3(0, 0, -1), rayLen)
+    if okR and type(hit) == 'number' and hit < rayLen then z = rayTop - hit end
+  end
+  local ok = pcall(teleporter.safeTeleport, v, vec3(x, y, z + 0.5),
+    quatFromDir(vec3(dx, dy, 0), vec3(0, 0, 1)), nil, nil, false, nil, true)
+  return ok == true
+end
+
+local function tryAlignToRoute()
+  local stage = (selected == 0) and adhocStage or list[selected]
+  local a = api()
+  if not stage or not a or not a.inWorld() or not a.connected() or not a.ready() or a.rebasing() then return end
+  local g = a.gps and a.gps()
+  if g and g.planning then return end
+  if not routeReady(stage, a) then return end
+  local rt = a.gpsRoute and a.gpsRoute()
+  if not (rt and type(rt.points) == 'table' and #rt.points >= 2) then return end
+  local p, v = a.pose(), vehicle()
+  if not p or p.camera or not v then return end
+  if stages.distance(p, stage.start) > START_RADIUS then alignPending = false return end
+  if (p.speed or 0) > 2 then return end
+  alignPending = false
+  alignVehicleToRoute(a, v, stage, p)
+end
+
 function M.reload()
   if state == 'countdown' or state == 'running' or state == 'teleporting' or heldId then
     return false, 'Cancel the current stage first.'
@@ -147,6 +240,7 @@ function M.reload()
   if not found then list, message = {}, why return false, why end
   list, selected, state, message = found, 1, 'idle', 'Select a stage and teleport to its start.'
   elapsed, nextCheckpoint, previous = 0, 1, nil
+  alignPending, adhocStage, adhocTeleported, activeStage = false, nil, false, nil
   resetResult()
   return true
 end
@@ -156,9 +250,18 @@ function M.select(index)
     return false, 'Cancel the current stage first.'
   end
   index = tonumber(index)
-  if not index or index ~= math.floor(index) or not list[index] then return false, 'Invalid stage.' end
+  if not index or index ~= math.floor(index) then return false, 'Invalid stage.' end
+  if index == 0 then
+    selected, state, message = 0, 'idle', 'Plot a route on the map, stop, then press Start.'
+    elapsed, nextCheckpoint, previous = 0, 1, nil
+    alignPending, adhocStage, adhocTeleported, activeStage = false, nil, false, nil
+    resetResult()
+    return true
+  end
+  if not list[index] then return false, 'Invalid stage.' end
   selected, state, message = index, 'idle', 'Teleport to the start.'
   elapsed, nextCheckpoint, previous = 0, 1, nil
+  alignPending, adhocStage, adhocTeleported, activeStage = false, nil, false, nil
   resetResult()
   return true
 end
@@ -167,8 +270,10 @@ function M.teleport()
   if state == 'countdown' or state == 'running' or state == 'teleporting' or heldId then
     return false, 'Cancel the current stage first.'
   end
-  local stage = list[selected]
-  if not stage then return false, 'No stage selected.' end
+  local stage = (selected == 0) and adhocStage or list[selected]
+  if not stage then
+    return false, selected == 0 and 'Plot a GPS route on the map and press Start.' or 'No stage selected.'
+  end
   local a, why = api()
   if not a then return false, why end
   if not a.ready() then return false, 'Wait for BeamNG.Earth to finish loading.' end
@@ -179,21 +284,45 @@ function M.teleport()
   if not ok then return false, why or 'Teleport refused.' end
   state, message = 'teleporting', 'Loading the stage start...'
   teleportTime, teleportDone, elapsed, nextCheckpoint, previous = 0, false, 0, 1, nil
+  alignPending, adhocTeleported = false, (selected == 0)
   resetResult()
   return true
 end
 
 local function begin(withRival, withWatch)
-  if state ~= 'ready' and state ~= 'finished' then return false, 'Teleport to the stage start first.' end
+  if heldId then return false, 'Cancel the current stage first.' end
+  local gpsMode = (selected == 0)
+  if not gpsMode and state ~= 'ready' and state ~= 'finished' then
+    return false, 'Teleport to the stage start first.'
+  end
+  if gpsMode and state ~= 'idle' and state ~= 'ready' and state ~= 'finished' then
+    return false, 'Cancel the current stage first.'
+  end
   local a, why = api()
   if not a then return false, why end
   if not a.ready() or a.rebasing() then return false, 'Wait for the world to finish loading.' end
-  local p, v, stage = a.pose(), vehicle(), list[selected]
+  local p, v = a.pose(), vehicle()
   if not p or p.camera or not v then return false, 'Enter a vehicle first.' end
-  if stages.distance(p, stage.start) > START_RADIUS then return false, 'Move closer to the start or teleport again.' end
   if p.speed > 1 then return false, 'Stop the vehicle before starting.' end
-  if not routeReady(stage, a) then
-    return false, 'GPS route is not ready or was changed. Check the map or teleport again.'
+  local stage, adhocTrack
+  if gpsMode then
+    if adhocTeleported and adhocStage then
+      stage = adhocStage
+      if stages.distance(p, stage.start) > START_RADIUS then return false, 'Move closer to the start or teleport again.' end
+      if not routeReady(stage, a) then
+        return false, 'GPS route is not ready or was changed. Check the map or teleport again.'
+      end
+    else
+      stage, adhocTrack, why = buildGpsStage(a, p)
+      if not stage then return false, why end
+    end
+  else
+    stage = list[selected]
+    if not stage then return false, 'No stage selected.' end
+    if stages.distance(p, stage.start) > START_RADIUS then return false, 'Move closer to the start or teleport again.' end
+    if not routeReady(stage, a) then
+      return false, 'GPS route is not ready or was changed. Check the map or teleport again.'
+    end
   end
   local bridge = rawget(_G, 'core_vehicleBridge')
   if not (bridge and bridge.executeAction) then return false, 'Vehicle freeze control is unavailable.' end
@@ -203,12 +332,15 @@ local function begin(withRival, withWatch)
   heldId, runVehicle = v:getID(), v:getID()
   countdown, elapsed, nextCheckpoint, previous = COUNTDOWN, 0, 1, nil
   resetResult()
-  runBest = scores.best(stage)
+  runBest = (not stage.adhoc) and scores.best(stage) or nil
   raceMode, watchMode, lastWatchCrashes, rivalWait = false, false, 0, 0
   despawnRivals()
   if withRival or withWatch then
-    local route = a.gpsRoute and a.gpsRoute()
-    local track = route and rivalLib.track(route.points)
+    local track = adhocTrack
+    if not track then
+      local rt = a.gpsRoute and a.gpsRoute()
+      track = rt and rivalLib.track(rt.points)
+    end
     local readyOk
     if not track then
       readyOk, why = false, 'The route geometry is not ready yet. Wait for the GPS route and try again.'
@@ -216,7 +348,8 @@ local function begin(withRival, withWatch)
       readyOk, why = rival.attach(a, v, stage, track)
       if readyOk then rivals = { rival } end
     else
-      local picked = roster.pick(v, rivalCount, opponentMode)
+      local count = rivalCount > 0 and rivalCount or 1
+      local picked = roster.pick(v, count, opponentMode)
       raceClass, racePlayerPI = picked.playerClass, picked.playerPI
       local n = #picked.specs
       readyOk = true
@@ -244,6 +377,8 @@ local function begin(withRival, withWatch)
     raceMode = withRival and true or false
     watchMode = withWatch and true or false
   end
+  if gpsMode then adhocStage = stage end
+  activeStage, alignPending = stage, false
   state = 'countdown'
   if withWatch then
     message = 'AI taking over...'
@@ -255,7 +390,7 @@ local function begin(withRival, withWatch)
   return true
 end
 
-function M.start() return begin(false, false) end
+function M.start() return begin(rivalCount > 0, false) end
 function M.race() return begin(true, false) end
 function M.watch() return begin(false, true) end
 
@@ -264,19 +399,28 @@ function M.cancel() return cancel('Stage cancelled.') end
 function M.status()
   local names = {}
   for i, stage in ipairs(list) do names[i] = stage.name end
-  local stage = list[selected]
+  local gpsMode = (selected == 0)
+  local stage = gpsMode and activeStage or list[selected]
   local a = api()
-  local best = stage and scores.best(stage)
+  local g = a and a.gps and a.gps() or nil
+  local best = stage and not stage.adhoc and scores.best(stage)
   local rs = rival.status()
-  return { stages = names, selected = selected, state = state, message = message, elapsed = elapsed + penalty,
+  local readyRoute = false
+  if a then
+    if gpsMode then readyRoute = gpsRouteReady(a)
+    elseif stage then readyRoute = routeReady(stage, a) end
+  end
+  return { stages = names, selected = selected, gpsMode = gpsMode, gpsName = g and g.name or nil,
+    canTeleport = (not gpsMode and list[selected] ~= nil) or (gpsMode and adhocStage ~= nil),
+    state = state, message = message, elapsed = elapsed + penalty,
     countdown = math.ceil(countdown), nextCheckpoint = nextCheckpoint,
     checkpointCount = stage and #stage.checkpoints or 0, held = heldId ~= nil,
-    routeReady = stage ~= nil and a ~= nil and routeReady(stage, a) or false, markerWarning = markerWarning,
+    routeReady = readyRoute, markerWarning = markerWarning,
     penalty = penalty, bestTime = best and best.time or nil, splitDelta = splitDelta, splitIndex = splitIndex,
     scoreWarning = scoreWarning, race = M.raceStatus(), watchMode = watchMode,
     rivalCount = rivalCount, opponentMode = opponentMode, raceClass = raceClass, racePlayerPI = racePlayerPI,
     aggression = rs.aggression, avoidCars = rs.avoidCars, racing = rs.racing, rubberBand = rs.rubberBand,
-    gripAssist = rs.gripAssist, aiParams = rs.aiParams, racingLine = rs.racingLine,
+    aiParams = rs.aiParams, racingLine = rs.racingLine,
     ai = rival.aiConfig(), aiTest = aitest.summary() }
 end
 
@@ -284,7 +428,6 @@ function M.setAggression(value) return applyToRivals(function(r) return r.setAgg
 function M.setAvoidCars(value) return applyToRivals(function(r) return r.setAvoidCars(value) end) end
 function M.setRacing(value) return applyToRivals(function(r) return r.setRacing(value) end) end
 function M.setRubberBand(value) return applyToRivals(function(r) return r.setRubberBand(value) end) end
-function M.setGripAssist(value) return applyToRivals(function(r) return r.setGripAssist(value) end) end
 function M.setAiParams(value) return applyToRivals(function(r) return r.setAiParams(value) end) end
 function M.setRacingLine(value) return applyToRivals(function(r) return r.setRacingLine(value) end) end
 function M.setParam(name, value) return applyToRivals(function(r) return r.setParam(name, value) end) end
@@ -294,7 +437,7 @@ function M.applyPreset(name) return applyToRivals(function(r) return r.applyPres
 function M.setRivalCount(value)
   value = tonumber(value)
   if not value or value ~= math.floor(value) then return false, 'Invalid rival count.' end
-  rivalCount = math.max(1, math.min(roster.MAX_RIVALS, value))
+  rivalCount = math.max(0, math.min(roster.MAX_RIVALS, value))
   return true
 end
 
@@ -408,7 +551,7 @@ function M.onVehicleDestroyed(id)
 end
 
 local function drawStartZone(dt)
-  local stage = list[selected]
+  local stage = (selected == 0) and (adhocTeleported and adhocStage or nil) or list[selected]
   local a = api()
   if (state ~= 'ready' and state ~= 'countdown') or not stage or not a or not a.inWorld()
       or not a.connected() or not a.ready() then
@@ -430,6 +573,9 @@ end
 
 function M.onUpdate(dtReal, dtSim)
   drawStartZone(dtReal)
+  if state == 'ready' and alignPending then
+    tryAlignToRoute()
+  end
   if state ~= 'teleporting' and state ~= 'countdown' and state ~= 'running' then return end
   local a = api()
   if not a or not a.inWorld() or not a.connected() then cancel('Stage cancelled: Earth disconnected.') return end
@@ -437,14 +583,16 @@ function M.onUpdate(dtReal, dtSim)
     teleportTime = teleportTime + math.max(0, dtReal or 0)
     if teleportTime > TELEPORT_TIMEOUT then cancel('Stage start did not load; try again.') return end
     if not teleportDone or not a.ready() then return end
-    local p, stage = a.pose(), list[selected]
-    if not p or p.camera or stages.distance(p, stage.start) > START_RADIUS then
+    local p = a.pose()
+    local stage = (selected == 0) and adhocStage or list[selected]
+    if not stage or not p or p.camera or stages.distance(p, stage.start) > START_RADIUS then
       cancel('Could not place the vehicle near the start; try again.')
       return
     end
     local ok, why = route(stage, a)
     if not ok then cancel('GPS route refused: ' .. (why or 'unknown error')) return end
-    state, message, teleportTime, teleportDone = 'ready', 'Waiting for the GPS route. Check the map for errors.', nil, nil
+    state, message, teleportTime, teleportDone, alignPending = 'ready', 'Waiting for the GPS route. Check the map for errors.', nil, nil, true
+    tryAlignToRoute()
     return
   end
   local v = vehicle()
@@ -492,9 +640,11 @@ function M.onUpdate(dtReal, dtSim)
       end
       if watchMode then
         local model = v.JBeam or (v.getJBeamFilename and v:getJBeamFilename())
-        aitest.start(list[selected] and list[selected].name, { model = model, config = v.partConfig }, rival.aiConfig())
+        local stg = activeStage or list[selected]
+        aitest.start(stg and stg.name, { model = model, config = v.partConfig }, rival.aiConfig())
         lastWatchCrashes = 0
       end
+      adhocTeleported = false
       state, message, elapsed, previous = 'running', watchMode and 'Watching AI...' or 'Go!', 0, p
     end
     return
@@ -518,25 +668,27 @@ function M.onUpdate(dtReal, dtSim)
     end
   end
   if previous then
+    local stage = activeStage or list[selected]
+    if not stage then cancel('Stage cancelled: stage unavailable.') return end
     if not watchMode then
       local travel = stages.distance(previous, p)
       local limit = math.max(20, math.max(previous.speed or 0, p.speed or 0) * dtSim * 3 + 10)
       if travel > limit then
         penalty = penalty + JUMP_PENALTY
-        local checkpoint = list[selected].checkpoints[nextCheckpoint]
+        local checkpoint = stage.checkpoints[nextCheckpoint]
         blockedCheckpoint = stages.distance(p, checkpoint) <= (checkpoint.radius or 20)
         previous, message = p, 'Position jump: 30-second penalty.'
         return
       end
       if blockedCheckpoint then
-        local checkpoint = list[selected].checkpoints[nextCheckpoint]
+        local checkpoint = stage.checkpoints[nextCheckpoint]
         if stages.distance(p, checkpoint) > (checkpoint.radius or 20) then blockedCheckpoint = false end
         previous = p
         return
       end
     end
     local t = 0
-    local checkpoints = list[selected].checkpoints
+    local checkpoints = stage.checkpoints
     while checkpoints[nextCheckpoint] do
       local hit = stages.entry(previous, p, checkpoints[nextCheckpoint], t)
       if not hit then break end
@@ -591,12 +743,14 @@ function M.onUpdate(dtReal, dtSim)
           despawnRivals()
           raceMode = false
         end
-        local ok, why, newBest = scores.record(list[selected], splitTime, splits)
-        if not ok then
-          warnScore(why)
-        elseif newBest then
-          warnScore(nil)
-          message = 'Stage finished: new personal best!'
+        if not stage.adhoc then
+          local ok, why, newBest = scores.record(stage, splitTime, splits)
+          if not ok then
+            warnScore(why)
+          elseif newBest then
+            warnScore(nil)
+            message = 'Stage finished: new personal best!'
+          end
         end
         return
       end
@@ -606,7 +760,10 @@ function M.onUpdate(dtReal, dtSim)
   previous = p
 end
 
-function M.onClientEndMission() cancel('Stage ended.') end
+function M.onClientEndMission()
+  adhocStage, activeStage = nil, nil
+  cancel('Stage ended.')
+end
 function M.onExtensionLoaded()
   local ok, why = scores.load()
   if not ok then warnScore(why) end

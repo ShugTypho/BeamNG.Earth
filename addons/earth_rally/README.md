@@ -14,8 +14,11 @@ instead. Install either the zip or the unpacked copy, not both. The mod needs Be
 
 ## Drive
 
-Choose a stage, press **Teleport**, and wait for the GPS route. The map shows routing errors. Face the car in the
-desired direction, stop near the start and press **Start**. The car is held during the three-second countdown.
+Choose a stage, press **Teleport**, and wait for the GPS route. The map shows routing errors. Once the GPS route
+arrives, the car is automatically aligned onto the road facing the stage direction. Stop near the start and press
+**Start**. You can also select **Current GPS Route** from the stage dropdown to race any route plotted on the in-game
+BeamNG.Earth map on the fly without teleporting (checkpoints are generated automatically along the route, and ad-hoc
+runs are not saved to `earthRally-scores.json`). The car is held during the three-second countdown.
 A red 30 m radius ring marks the start point after teleporting and during the countdown; it disappears at Go.
 It is a visual marker only: starting is allowed within 60 m of its centre. The ring follows terrain height, so it
 may not lie on an elevated bridge.
@@ -45,31 +48,31 @@ This is not cheat-proof: only the ordered checkpoints are enforced. A release er
 to retry. The hold uses BeamNG's vehicle freeze action; its behavior with other mods that also freeze the same vehicle
 has not been verified.
 
-### Race an AI rival
+### Race AI rivals
 
-After the route is ready, press **Race** instead of **Start**. A rival in the same car as yours (painted blue when the
-game accepts the paint) spawns 8 m ahead of you on the route. Both cars are held during the countdown and released at
-Go. Your timer, checkpoints, penalties and personal best work exactly as with **Start**; the rival is not scored.
-The HUD shows the rival's distance ahead or behind along the route, its checkpoint count, your time difference to it
-at each checkpoint it has already passed, and the result when you finish.
+Open **AI Menu** and increase **Rivals** above `0` (`1–5`; `0` is normal Time Trial mode), then press **Start** after
+the route is ready. Rivals spawn single-file ahead of you on the route (matching your car's PI class by default, or
+mirroring your car / a chosen class). All cars are held during the countdown and released at Go. Your timer,
+checkpoints, penalties and personal best work identically to Time Trial; rivals are not scored.
+The HUD shows your race position and gaps (or the single rival's distance ahead/behind and checkpoint delta), plus
+finish standings.
 
-The rival is driven by BeamNG's stock AI (`ai.driveUsingPath` with `ai.setRacing`), routed along Earth's streamed
-road graph using `map.getPath` up to 450 m ahead (with connected edge-walking and route sampling as fallbacks). A
-curvature-based exit speed on the tail waypoint prevents dead-end braking at the edge of the clipped graph, and
-`onVehicleMapmgrUpdate` plus a 1 s heartbeat re-sends the forward-trimmed path whenever Earth reloads the streamed
-graph. Ground exists only in a block around the player, so the rival combines lead-distance caps with `groundHeight`
-(`'terrain'` vs `'land'`) safety checks: it tapers its speed past 300 m ahead, holds past 400 m (or within 90 m of the
-block's forward edge) until back under 380 m with 120 m of terrain ahead, and respawns 30 m behind you if it leaves the
-back edge (or falls more than 350 m behind), with skipped checkpoints counted as passed. The HUD exposes
-aggression (`0.3–1.5`, default `1.0`), **Avoid cars**, **Race mode**, **Rubberband**, **Grip assist** (optional
-downforce and lateral-slip damping so stock AI stays planted on bumpy DEM roads), and **AI skill params**. If you finish
-before the rival, you win. The rival is removed when the race ends or is cancelled, and when the run is cancelled by a
-teleport, vehicle change or disconnect. In-game testing has been run on Angeles Crest and CA1; rebases and some edge
-cases remain mock-tested only.
+Rivals are driven by BeamNG's stock AI (`ai.driveUsingPath` with `ai.setRacing(true)` enabled by default), routed along
+Earth's streamed road graph using `map.getPath` up to 450 m ahead (with connected edge-walking and route sampling as
+fallbacks). A curvature-based exit speed on the tail waypoint prevents dead-end braking at the edge of the clipped
+graph, and `onVehicleMapmgrUpdate` plus a 1 s heartbeat re-sends the forward-trimmed path whenever Earth reloads the
+streamed graph. Ground exists only in a block around the player, so rivals combine lead-distance caps with
+`groundHeight` (`'terrain'` vs `'land'`) safety checks: they taper speed past 300 m ahead, hold past 400 m (or within
+90 m of the block's forward edge) until back under 380 m with 120 m of terrain ahead, and respawn 30 m behind you if
+they leave the back edge (or fall more than 350 m behind), with skipped checkpoints counted as passed. **AI Menu**
+exposes rival count (`0–5`), opponent class/mode, **Watch AI**, aggression (`0.3–2.0`, default `1.0`), **Avoid cars**,
+**Racing line**, and **AI skill params** / **AI Lab**. Rivals are removed when the race ends or is
+cancelled, and when the run is cancelled by a teleport, vehicle change or disconnect. In-game testing has been run on
+Angeles Crest and CA1; rebases and some edge cases remain mock-tested only.
 
 ## Create stages
 
-Edit [stages.json](art/earthRally/stages.json) in the installed mod, then press **Reload stages**. Keep a backup of
+Edit [stages.json](art/earthRally/stages.json) in the installed mod, then reload the extension (`earthRally_main.reload()` or restart). Keep a backup of
 your edits when replacing the mod. The bundled Baltimore route is a short test route, not a real rally stage.
 
 Each stage has a `name`, a `start` (`lat` and `lon` in decimal degrees), and a `checkpoints` array in driving order.
@@ -97,8 +100,8 @@ With Python installed, run from the repository root, substituting your file, sta
 python addons\earth_rally\geojson_to_stage.py "C:\path\route.geojson" --name "My stage" --checkpoints 4
 ```
 
-The command prints one stage object; add it to the `stages` array in the installed `stages.json`, then press
-**Reload stages**. It does not modify existing files. The input must be a GeoJSON LineString, a Feature containing
+The command prints one stage object; add it to the `stages` array in the installed `stages.json`, then reload the
+extension. It does not modify existing files. The input must be a GeoJSON LineString, a Feature containing
 one, or a FeatureCollection containing exactly one such Feature. Start and finish come from its first and last
 coordinates. `--checkpoints` is the number of intermediate checkpoints (0-10, default 4); the finish is separate.
 Intermediate points are spaced approximately evenly along the input line. The GPS plans its own route between

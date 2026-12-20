@@ -36,7 +36,6 @@ M.AGGRESSION_MAX = 2.0
 M.AVOID_CARS = true
 M.RACING = true
 M.RUBBER_BAND = false
-M.GRIP_ASSIST = false
 M.RACING_LINE = false
 M.LINE_MARGIN = raceline.DEFAULT_MARGIN
 -- Receding horizon: keep a fixed lookahead reserve at the far end of the ~400 m streamed window so the
@@ -48,11 +47,6 @@ M.AGG_STRAIGHT_BONUS = 0.35
 M.AGG_TIGHT_DROP = 0.00
 M.AGG_KAPPA_FAST = 0.008   -- R >= 125 m: full straight/sweeper bonus
 M.AGG_KAPPA_TIGHT = 0.022  -- R <= 45 m: floor at base aggression (1.00)
-M.DOWNFORCE_COEF = 0.002
-M.DOWNFORCE_MAX = 4.0
-M.SLIP_DEADZONE = 1.5
-M.SLIP_DAMP = 2.5
-M.BOOST_ACCEL = 1.0
 M.DEBUG_LOG = false
 M.DEBUG_DRAW = 'off'
 M.USE_AI_PARAMS = true
@@ -152,6 +146,7 @@ local function direction(a, track, s)
   if not (x0 and x1) then return nil end
   return normalize(x1 - x0, y1 - y0)
 end
+M.direction = direction
 
 -- Speed cap (m/s) when the rival is far ahead of the player, or nil for unrestricted pace.
 -- Smoothly tapers toward the player's speed so the rival stays inside the streamed terrain block
@@ -211,10 +206,11 @@ function M.curvatureAhead(track, s, speed)
 end
 
 -- Scale base aggression up on straights/fast sweepers and down before tight corners.
-function M.scheduledAggression(baseAgg, maxKappa)
+function M.scheduledAggression(baseAgg, maxKappa, straightBonus)
   local span = M.AGG_KAPPA_TIGHT - M.AGG_KAPPA_FAST
   local t = span > 1e-6 and math.max(0, math.min(1, ((maxKappa or 0) - M.AGG_KAPPA_FAST) / span)) or 0
-  local delta = M.AGG_STRAIGHT_BONUS * (1 - t) - M.AGG_TIGHT_DROP * t
+  local bonus = straightBonus ~= nil and straightBonus or M.AGG_STRAIGHT_BONUS
+  local delta = bonus * (1 - t) - M.AGG_TIGHT_DROP * t
   return math.max(M.AGGRESSION_MIN, math.min(M.AGGRESSION_MAX, baseAgg + delta))
 end
 
@@ -233,8 +229,8 @@ local PARAM_LIMITS = {
   awarenessForceCoef = { 0, 2 },
   lookAheadKv = { 0.3, 1.0 },
   staticFrictionCoefMult = { 0.75, 1.5 },
-  boostAccel = { 0, 3 },
   lineMargin = { raceline.MARGIN_MIN, raceline.MARGIN_MAX },
+  aggStraightBonus = { 0.1, 0.9 },
 }
 
 local DEBUG_MODES = { off = true, trajectory = true, speeds = true }
@@ -264,18 +260,17 @@ function M.new()
   local id, state, age, track, cps, cpS, owned
   local label, className, pi, aggressionOffset, driveOffset
   local nextCp, prev, splits, finishTime, gap
-  local hint, playerHint, driveTimer, speedTimer, respawnWait, staleCooldown, planEnd, lastChain, lastRawIds, lastTail, rlCommitted, rlCommittedEndS, rlForceStart, lastSpeedCap, lastSentAgg, prevFwdSpeed, holding, assisted, logging
+  local hint, playerHint, driveTimer, speedTimer, respawnWait, staleCooldown, planEnd, lastChain, lastRawIds, lastTail, rlCommitted, rlCommittedEndS, rlForceStart, lastSpeedCap, lastSentAgg, holding, assisted, logging
   local grace, stuckT, flipT, kick
   local crashes, replanSeq, rlAppends, rlRestarts, mapSwaps, lastDiag, lastS, lastSpeed, lastVLat, lastRoadDist
   local aggression = M.AGGRESSION
   local avoidCars = M.AVOID_CARS
   local racing = M.RACING
   local rubberBand = M.RUBBER_BAND
-  local gripAssist = M.GRIP_ASSIST
   local aiParams = M.USE_AI_PARAMS
   local racingLine = M.RACING_LINE
   local lineMargin = M.LINE_MARGIN
-  local boostAccel = M.BOOST_ACCEL
+  local aggStraightBonus = M.AGG_STRAIGHT_BONUS
   local debugDraw = M.DEBUG_DRAW
   local params = {
     turnForceCoef = M.TURN_FORCE,
@@ -290,7 +285,7 @@ function M.new()
     label, className, pi, aggressionOffset, driveOffset = nil, nil, nil, 0, 0
     nextCp, prev, splits, finishTime, gap = 1, nil, {}, nil, nil
     hint, playerHint, driveTimer, speedTimer, respawnWait, staleCooldown = nil, nil, 0, 0, 0, 0
-    planEnd, lastChain, lastRawIds, lastTail, rlCommitted, rlCommittedEndS, rlForceStart, lastSpeedCap, prevFwdSpeed, holding, assisted = nil, nil, nil, nil, nil, nil, false, nil, nil, false, false
+    planEnd, lastChain, lastRawIds, lastTail, rlCommitted, rlCommittedEndS, rlForceStart, lastSpeedCap, holding, assisted = nil, nil, nil, nil, nil, nil, false, nil, false, false
     logging = false
     grace, stuckT, flipT, kick = 0, 0, 0, nil
     crashes, replanSeq, rlAppends, rlRestarts, mapSwaps, lastDiag, lastS, lastSpeed, lastVLat, lastRoadDist = 0, 0, 0, 0, 0, nil, 0, 0, 0, nil
@@ -837,7 +832,7 @@ function M.new()
     if needReplan then lastSpeedCap = cap end
     local targetSpeed = cap or M.UNLIMITED_SPEED
     local rbMode = rubberBand and 'rubberBand' or 'off'
-    local effAgg = rubberBand and effectiveAggression() or M.scheduledAggression(effectiveAggression(), M.curvatureAhead(track, s, speed))
+    local effAgg = rubberBand and effectiveAggression() or M.scheduledAggression(effectiveAggression(), M.curvatureAhead(track, s, speed), aggStraightBonus)
     local paramsArg = paramsSnippet()
     local dbgArg = debugDraw ~= 'off' and (debugDrawSnippet(debugDraw) .. '; ') or ''
     if racingLine and rlCommitted and #rlCommitted >= 3 then
@@ -937,88 +932,33 @@ function M.new()
 
   local function applyAggression(obj, s, speed)
     if rubberBand then return end
-    local target = M.scheduledAggression(effectiveAggression(), M.curvatureAhead(track, s, speed))
+    local target = M.scheduledAggression(effectiveAggression(), M.curvatureAhead(track, s, speed), aggStraightBonus)
     if lastSentAgg and math.abs(target - lastSentAgg) < 0.02 then return end
     lastSentAgg = target
     command(obj, string.format('ai.setAggression(%.2f)', target))
   end
 
-  local function applyGripAssist(obj, dtSim)
-    if not gripAssist or dtSim <= 0 or dtSim > 0.1 then return end
-    if not (obj.getVelocity and obj.getDirectionVector and obj.getDirectionVectorUp and obj.applyClusterVelocityScaleAdd) then return end
-    local vel = obj:getVelocity()
-    local up = obj:getDirectionVectorUp()
-    local fwd = obj:getDirectionVector()
-    if not (vel and up and fwd) or up.z < 0.7 or vel.z < -8 then return end
-    local speed2 = vel.x * vel.x + vel.y * vel.y + vel.z * vel.z
-    if speed2 < 100 then return end -- below 10 m/s
-    local aDown = math.min(M.DOWNFORCE_MAX, M.DOWNFORCE_COEF * speed2)
-    local dvx = -up.x * aDown * dtSim
-    local dvy = -up.y * aDown * dtSim
-    local dvz = -up.z * aDown * dtSim
-    local rx = fwd.y * up.z - fwd.z * up.y
-    local ry = fwd.z * up.x - fwd.x * up.z
-    local rz = fwd.x * up.y - fwd.y * up.x
-    local rl = math.sqrt(rx * rx + ry * ry + rz * rz)
-    if rl > 1e-4 then
-      rx, ry, rz = rx / rl, ry / rl, rz / rl
-      local vLat = vel.x * rx + vel.y * ry + vel.z * rz
-      if math.abs(vLat) > M.SLIP_DEADZONE then
-        local excess = vLat > 0 and (vLat - M.SLIP_DEADZONE) or (vLat + M.SLIP_DEADZONE)
-        local damp = -excess * math.min(0.5, M.SLIP_DAMP * dtSim)
-        dvx, dvy, dvz = dvx + rx * damp, dvy + ry * damp, dvz + rz * damp
-      end
-    end
-    pcall(obj.applyClusterVelocityScaleAdd, obj, -1, 1, dvx, dvy, dvz)
-  end
-
-  -- Subtle straight-line / corner-exit acceleration boost (~10-15% power handicap).
-  -- Only applies while upright, aligned (low slip), accelerating (never while braking), and under any active speed cap.
-  local function applyBoost(obj, dtSim, cap)
-    if (boostAccel or 0) <= 0 or dtSim <= 0 or dtSim > 0.1 then prevFwdSpeed = nil return end
-    if not (obj.getVelocity and obj.getDirectionVector and obj.getDirectionVectorUp and obj.applyClusterVelocityScaleAdd) then return end
-    local vel = obj:getVelocity()
-    local up = obj:getDirectionVectorUp()
-    local fwd = obj:getDirectionVector()
-    if not (vel and up and fwd) or up.z < 0.7 or vel.z < -8 then prevFwdSpeed = nil return end
-    local vFwd = vel.x * fwd.x + vel.y * fwd.y + vel.z * fwd.z
-    local was = prevFwdSpeed
-    prevFwdSpeed = vFwd
-    if not was or vFwd < 5 or vFwd < was - 0.05 then return end
-    if cap and vFwd >= cap - 1 then return end
-    local rx = fwd.y * up.z - fwd.z * up.y
-    local ry = fwd.z * up.x - fwd.x * up.z
-    local rz = fwd.x * up.y - fwd.y * up.x
-    local rl = math.sqrt(rx * rx + ry * ry + rz * rz)
-    if rl > 1e-4 then
-      local vLat = (vel.x * rx + vel.y * ry + vel.z * rz) / rl
-      if math.abs(vLat) > 2.5 then return end
-    end
-    local dv = boostAccel * dtSim
-    pcall(obj.applyClusterVelocityScaleAdd, obj, -1, 1, fwd.x * dv, fwd.y * dv, fwd.z * dv)
-  end
-
   local function hold(obj)
-    holding, planEnd, lastChain, lastRawIds, lastTail, rlCommitted, rlCommittedEndS, rlForceStart, lastSpeedCap, prevFwdSpeed = true, nil, nil, nil, nil, nil, nil, false, nil, nil
+    holding, planEnd, lastChain, lastRawIds, lastTail, rlCommitted, rlCommittedEndS, rlForceStart, lastSpeedCap = true, nil, nil, nil, nil, nil, nil, false, nil
     command(obj, "ai.setMode('stop')")
   end
 
   -- Put the vehicle back on the route at targetS, upright and moving at launchSpeed, with skipped
-  -- checkpoints counted as passed. Used when far behind, stuck or flipped.
+  -- checkpoints counted as passed. Used when far behind, stuck or flipped. Returns true on success.
   local function respawn(a, obj, targetS, speed, runTime)
     local s = math.max(0, math.min(track.total, targetS))
     local pt = M.pointAt(track, s)
     local x, y = a.toGame(pt.lat, pt.lon, 0)
     local dx, dy = direction(a, track, s)
     local teleporter = rawget(_G, 'spawn')
-    if not (x and dx and teleporter and teleporter.safeTeleport) then return end
+    if not (x and dx and teleporter and teleporter.safeTeleport) then return false end
     local ground, kind
     if a.groundHeight then ground, kind = a.groundHeight(x, y) end
-    if not (type(ground) == 'number' and ground == ground and math.abs(ground) < math.huge) then return end
-    if kind and kind ~= 'terrain' then return end
+    if not (type(ground) == 'number' and ground == ground and math.abs(ground) < math.huge) then return false end
+    if kind and kind ~= 'terrain' then return false end
     local ok = pcall(teleporter.safeTeleport, obj, vec3(x, y, ground + 1),
       quatFromDir(vec3(dx, dy, 0), vec3(0, 0, 1)), nil, nil, false, nil, true)
-    if not ok then return end
+    if not ok then return false end
     -- Launch once the reset has settled, alongside the first steer command, capped so a corner respawn is safe.
     local launchV = owned and math.min(M.RESPAWN_MAX_SPEED, math.max(0, tonumber(speed) or 0)) or 0
     kick = launchV > 1 and { x = dx * launchV, y = dy * launchV, speed = launchV } or nil
@@ -1029,8 +969,12 @@ function M.new()
         splits[nextCp] = runTime
         nextCp = nextCp + 1
       end
-      if not cps[nextCp] then finishTime, state = runTime, 'finished' end
+      if not cps[nextCp] then
+        finishTime, state = runTime, 'finished'
+        hold(obj)
+      end
     end
+    return true
   end
 
   local function stuckOrFlipped(obj, dtSim)
@@ -1212,8 +1156,18 @@ function M.new()
       local crashed = stuckOrFlipped(obj, dtSim)
       if crashed then crashes = crashes + 1 end
       if offBehind or crashed then
-        local targetS = owned and math.max(0, playerS - M.RESPAWN_BEHIND_M) or math.max(0, s - 15)
-        respawn(a, obj, targetS, owned and playerPose.speed or 0, runTime)
+        local okRespawn = false
+        if not owned then
+          okRespawn = respawn(a, obj, math.max(0, s - 15), 0, runTime)
+        elseif crashed and not offBehind and gap >= 20 then
+          okRespawn = respawn(a, obj, math.max(0, s), 0, runTime)
+          if not okRespawn then
+            okRespawn = respawn(a, obj, math.max(0, playerS - M.RESPAWN_BEHIND_M), playerPose.speed, runTime)
+          end
+        else
+          okRespawn = respawn(a, obj, math.max(0, playerS - M.RESPAWN_BEHIND_M), playerPose.speed, runTime)
+        end
+        if not okRespawn then stuckT, flipT = 0, 0 end
         return true
       end
     end
@@ -1236,8 +1190,6 @@ function M.new()
       end
       cap = M.paceSpeed(gap, playerPose.speed)
     end
-    applyGripAssist(obj, dtSim)
-    applyBoost(obj, dtSim, cap)
     driveTimer = driveTimer + stepReal
     speedTimer = speedTimer + stepReal
     if driveTimer >= M.DRIVE_INTERVAL_S then
@@ -1263,12 +1215,12 @@ function M.new()
     end
     local startTimer = math.max(0, M.DRIVE_INTERVAL_S - (driveOffset or 0))
     state, driveTimer, speedTimer, respawnWait, prev, grace = 'racing', startTimer, 0, 0, nil, M.GRACE_S
-    planEnd, lastChain, lastRawIds, lastTail, rlCommitted, rlCommittedEndS, rlForceStart, lastSpeedCap, lastSentAgg, prevFwdSpeed = nil, nil, nil, nil, nil, nil, false, nil, nil, nil
+    planEnd, lastChain, lastRawIds, lastTail, rlCommitted, rlCommittedEndS, rlForceStart, lastSpeedCap, lastSentAgg = nil, nil, nil, nil, nil, nil, false, nil, nil
     logging = M.DEBUG_LOG
     if logging and log then
       log('I', 'earthRally', string.format(
-        'rival: race start (aggression=%.2f avoidCars=%s racing=%s rubberBand=%s gripAssist=%s owned=%s)',
-        effectiveAggression(), avoidCars and 'on' or 'off', tostring(racing), tostring(rubberBand), tostring(gripAssist), tostring(owned)))
+        'rival: race start (aggression=%.2f avoidCars=%s racing=%s rubberBand=%s owned=%s)',
+        effectiveAggression(), avoidCars and 'on' or 'off', tostring(racing), tostring(rubberBand), tostring(owned)))
     end
     command(obj, 'mapmgr.requestMap()')
     if debugDraw ~= 'off' then command(obj, debugDrawSnippet(debugDraw)) end
@@ -1283,7 +1235,7 @@ function M.new()
     lastSentAgg = nil
     local obj = object()
     if obj and state == 'racing' and not holding then
-      local target = rubberBand and effectiveAggression() or M.scheduledAggression(effectiveAggression(), M.curvatureAhead(track, lastS, lastSpeed))
+      local target = rubberBand and effectiveAggression() or M.scheduledAggression(effectiveAggression(), M.curvatureAhead(track, lastS, lastSpeed), aggStraightBonus)
       lastSentAgg = target
       command(obj, string.format('ai.setAggression(%.2f)', target))
     end
@@ -1325,13 +1277,6 @@ function M.new()
     return true
   end
 
-  -- Whether subtle downforce + lateral-slip damping assist is applied to the rival.
-  function self.setGripAssist(value)
-    if type(value) ~= 'boolean' then return false, 'Invalid grip-assist setting.' end
-    gripAssist = value
-    return true
-  end
-
   -- Whether BeamNG's raceAiParameters tuning is applied.
   function self.setAiParams(value)
     if type(value) ~= 'boolean' then return false, 'Invalid AI-params setting.' end
@@ -1365,15 +1310,22 @@ function M.new()
     return true
   end
 
-  -- Live tuning for individual ai.setParameters keys, boostAccel, and lineMargin.
+  -- Live tuning for individual ai.setParameters keys and lineMargin.
   function self.setParam(name, value)
     local lim = PARAM_LIMITS[name]
     if not lim then return false, 'Unknown AI parameter.' end
     value = tonumber(value)
     if not value or value ~= value then return false, 'Invalid parameter value.' end
     value = math.max(lim[1], math.min(lim[2], value))
-    if name == 'boostAccel' then
-      boostAccel = value
+    if name == 'aggStraightBonus' then
+      aggStraightBonus = value
+      lastSentAgg = nil
+      local obj = object()
+      if obj and state == 'racing' and not holding and not rubberBand then
+        local target = M.scheduledAggression(effectiveAggression(), M.curvatureAhead(track, lastS, lastSpeed), aggStraightBonus)
+        lastSentAgg = target
+        command(obj, string.format('ai.setAggression(%.2f)', target))
+      end
       return true
     end
     if name == 'lineMargin' then
@@ -1412,27 +1364,16 @@ function M.new()
     return true
   end
 
-  -- Quick presets for comparing stock AI, tuned rally AI, and grip-assisted AI.
+  -- Quick presets for comparing stock AI and tuned rally AI.
   function self.applyPreset(name)
     if name == 'stock' then
       params.turnForceCoef, params.edgeDist, params.awarenessForceCoef, params.lookAheadKv, params.staticFrictionCoefMult = 2.0, 0.0, 0.25, 0.60, 0.95
-      boostAccel = 0.0
       self.setAiParams(false)
-      self.setGripAssist(false)
       self.setRacing(true)
       return true
     elseif name == 'rally' then
       params.turnForceCoef, params.edgeDist, params.awarenessForceCoef, params.lookAheadKv, params.staticFrictionCoefMult = 3.5, 0.0, 0.25, 0.60, 1.10
-      boostAccel = 1.0
       self.setAiParams(true)
-      self.setGripAssist(false)
-      self.setRacing(true)
-      return true
-    elseif name == 'grip' then
-      params.turnForceCoef, params.edgeDist, params.awarenessForceCoef, params.lookAheadKv, params.staticFrictionCoefMult = 3.5, 0.0, 0.25, 0.60, 1.10
-      boostAccel = 1.0
-      self.setAiParams(true)
-      self.setGripAssist(true)
       self.setRacing(true)
       return true
     end
@@ -1445,11 +1386,10 @@ function M.new()
       avoidCars = avoidCars,
       racing = racing,
       rubberBand = rubberBand,
-      gripAssist = gripAssist,
       aiParams = aiParams,
       racingLine = racingLine,
       lineMargin = lineMargin,
-      boostAccel = boostAccel,
+      aggStraightBonus = aggStraightBonus,
       debugDraw = debugDraw,
       turnForceCoef = params.turnForceCoef,
       edgeDist = params.edgeDist,
@@ -1479,11 +1419,10 @@ function M.new()
     avoidCars = c.avoidCars
     racing = c.racing
     rubberBand = c.rubberBand
-    gripAssist = c.gripAssist
     aiParams = c.aiParams
     racingLine = c.racingLine
     lineMargin = c.lineMargin
-    boostAccel = c.boostAccel
+    if c.aggStraightBonus ~= nil then aggStraightBonus = c.aggStraightBonus end
     debugDraw = c.debugDraw
     params.turnForceCoef = c.turnForceCoef
     params.edgeDist = c.edgeDist
@@ -1550,9 +1489,9 @@ function M.new()
     return { id = id, state = state, checkpoints = done, splits = splits, finishTime = finishTime, gap = gap,
       s = lastS, label = label, className = className, pi = pi,
       holding = holding, assisted = assisted, aggression = aggression, avoidCars = avoidCars, racing = racing,
-      rubberBand = rubberBand, gripAssist = gripAssist, aiParams = aiParams, racingLine = racingLine,
-      lineMargin = lineMargin, speedCap = lastSpeedCap,
-      boostAccel = boostAccel, debugDraw = debugDraw, owned = owned,
+      rubberBand = rubberBand, aiParams = aiParams, racingLine = racingLine,
+      lineMargin = lineMargin, aggStraightBonus = aggStraightBonus, speedCap = lastSpeedCap,
+      debugDraw = debugDraw, owned = owned,
       turnForceCoef = params.turnForceCoef, edgeDist = params.edgeDist,
       awarenessForceCoef = params.awarenessForceCoef, lookAheadKv = params.lookAheadKv,
       staticFrictionCoefMult = params.staticFrictionCoefMult }

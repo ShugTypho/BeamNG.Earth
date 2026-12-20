@@ -249,10 +249,7 @@ T.check(rally.setRubberBand(true) and rally.status().rubberBand == true, 'rubber
 T.check(commands[#commands]:find("ai.setAggressionMode('rubberBand')", 1, true), 'rubberBand applies to the running rival')
 T.check(not rally.setRubberBand('yes'), 'invalid rubberBand is rejected')
 rally.setRubberBand(false)
-T.check(rally.status().gripAssist == false, 'gripAssist defaults to off')
-T.check(rally.setGripAssist(true) and rally.status().gripAssist == true, 'gripAssist is toggleable')
-T.check(not rally.setGripAssist('no'), 'invalid gripAssist is rejected')
-rally.setGripAssist(false)
+T.check(rally.status().gripAssist == nil and rally.setGripAssist == nil, 'gripAssist is removed')
 T.check(rally.status().aiParams == true, 'aiParams defaults to on')
 T.check(rally.setAiParams(false) and rally.status().aiParams == false, 'aiParams is toggleable')
 T.check(commands[#commands]:find('turnForceCoef=2', 1, true) and commands[#commands]:find('staticFrictionCoefMult=0.95', 1, true),
@@ -312,14 +309,23 @@ local trackDummy = rival.track({ { lat = 0, lon = 0 }, { lat = 0.004, lon = 0 } 
 T.check(watchRival.attach(nil, playerObj, stageDummy, trackDummy), 'watch rival attaches to player car')
 T.check(watchRival.isReady(), 'attached watch rival is immediately ready')
 T.check(watchRival.setParam('turnForceCoef', 4.0), 'setParam updates turnForceCoef')
-T.check(watchRival.setParam('boostAccel', 1.5), 'setParam updates boostAccel')
+T.check(watchRival.setParam('aggStraightBonus', 0.6) and watchRival.aiConfig().aggStraightBonus == 0.6,
+  'setParam updates aggStraightBonus')
+T.check(watchRival.setParam('aggStraightBonus', 1.5) and watchRival.aiConfig().aggStraightBonus == 0.9,
+  'aggStraightBonus clamps to 0.9')
+T.check(watchRival.setParam('aggStraightBonus', 0.0) and watchRival.aiConfig().aggStraightBonus == 0.1,
+  'aggStraightBonus clamps to 0.1')
+T.check(math.abs(rival.scheduledAggression(1.0, 0, 0.7) - 1.7) < 1e-6,
+  'scheduledAggression uses custom straightBonus on straights')
+T.check(not watchRival.setParam('boostAccel', 1.5), 'setParam rejects removed boostAccel')
 T.check(not watchRival.setParam('invalidKey', 1.0), 'setParam rejects unknown keys')
 T.check(watchRival.setDebugDraw('trajectory'), 'setDebugDraw accepts trajectory')
 T.check(not watchRival.setDebugDraw('bogus'), 'setDebugDraw rejects bogus mode')
 T.check(watchRival.applyPreset('stock'), 'applyPreset stock succeeds')
-T.check(watchRival.aiConfig().boostAccel == 0 and watchRival.aiConfig().aiParams == false, 'stock preset clears boost and aiParams')
+T.check(watchRival.aiConfig().boostAccel == nil and watchRival.aiConfig().aiParams == false, 'stock preset clears aiParams')
 T.check(watchRival.applyPreset('rally'), 'applyPreset rally succeeds')
-T.check(watchRival.aiConfig().turnForceCoef == 3.5 and watchRival.aiConfig().boostAccel == 1.0, 'rally preset sets rally defaults')
+T.check(watchRival.aiConfig().turnForceCoef == 3.5 and watchRival.aiConfig().aiParams == true, 'rally preset sets rally defaults')
+T.check(not watchRival.applyPreset('grip'), 'removed grip preset is rejected')
 T.check(watchRival.go(), 'watch rival go succeeds without unfreezing')
 watchRival.despawn()
 T.check(not playerDeleted, 'watch rival despawn NEVER deletes the player vehicle')
@@ -432,6 +438,53 @@ do
 end
 T.check(rally.setRacingLine(true) and rally.status().racingLine == true, 'racingLine toggles on')
 T.check(rally.setRacingLine(false) and rally.status().racingLine == false, 'racingLine toggles off')
+
+-- Unified Start with rivalCount = 0 (Time Trial) vs > 0 (Race)
+rally.cancel()
+pos.lat, pos.speed = 0, 0
+rally.teleport()
+rally.onBeamNGEarthTeleported()
+rally.onUpdate(1, 1)
+routeVersion = 1
+T.check(rally.setRivalCount(0) and rally.status().rivalCount == 0, 'rivalCount accepts 0 (Time Trial)')
+T.check(rally.start() and rally.status().race == nil and rally.status().state == 'countdown',
+  'start() with rivalCount=0 runs solo Time Trial')
+rally.cancel()
+rally.teleport()
+rally.onBeamNGEarthTeleported()
+rally.onUpdate(1, 1)
+T.check(rally.setRivalCount(2) and rally.status().rivalCount == 2, 'rivalCount accepts 2')
+T.check(rally.start() and rally.status().race and rally.status().race.active and rally.status().race.count == 2,
+  'start() with rivalCount=2 launches a 2-rival race')
+rally.cancel()
+rally.setRivalCount(0)
+
+-- Leading AI crash resets in-place on the road (standing start), not behind the player
+rally.teleport()
+rally.onBeamNGEarthTeleported()
+rally.onUpdate(1, 1)
+routeVersion = 1
+T.check(rally.race(), 'race starts for leading-crash test')
+rally.onUpdate(1, 1)
+rally.onUpdate(3, 3)
+pos.lat, pos.speed = .001, 20
+rivalPos = mapVec(25, .003 * M_PER_DEG, 0)
+rivalSpeed, rivalUp = 0, 0
+placed, kicked = nil, nil
+rally.onUpdate(1, 6) -- clear grace
+rally.onUpdate(1, 2) -- trigger flip reset while > 20 m ahead of player
+T.check(placed and placed.y > .0025 * M_PER_DEG and math.abs(placed.x) < 1,
+  'leading crashed rival resets onto the road at its current progress, not behind player')
+rally.onUpdate(1, 1)
+T.check(kicked == nil, 'leading crashed rival resets with standing start instead of flying kick')
+-- Small lead (< 20 m) falls back to respawning behind player to avoid spawning on top of them
+rivalPos = mapVec(5, .001 * M_PER_DEG + 5, 0)
+placed, kicked = nil, nil
+rally.onUpdate(1, 6)
+rally.onUpdate(1, 2)
+T.check(placed and placed.y < .001 * M_PER_DEG, 'crashed rival within 20 m of player respawns behind player')
+rivalSpeed, rivalUp = 30, 1
+rally.cancel()
 
 print(string.format('earth rally rival: %d passed, %d failed', T.passed, T.failed))
 os.exit(T.failed == 0 and 0 or 1)
