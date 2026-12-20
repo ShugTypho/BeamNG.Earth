@@ -179,5 +179,55 @@ T.check(rally.status().state == 'idle' and rally.status().message:find('did not 
 rally.onExtensionLoaded()
 T.check(rally.status().bestTime == firstBest, 'personal best is restored after extension reload')
 
+-- Post-teleport auto-alignment onto GPS route road & direction (runs once when routeReady becomes true)
+local alignedPos, alignedRot, alignCalls = nil, nil, 0
+quatFromDir = function(d) return { dx = d.x, dy = d.y } end
+spawn = { safeTeleport = function(_, p, r) alignedPos, alignedRot, alignCalls = p, r, alignCalls + 1; return true end }
+beamngEarth_api.gpsRoute = function() return { points = { { 0, 0 }, { .001, 0 } } } end
+beamngEarth_api.toGame = function(lat, lon) return lon * 111195, lat * 111195, 0 end
+pos.lat, pos.lon, pos.speed = 0, 0, 5
+routeVersion = 0
+T.check(rally.teleport(), 'teleport for alignment check')
+rally.onBeamNGEarthTeleported()
+rally.onUpdate(1, 1)
+T.check(alignCalls == 0, 'alignment waits until GPS route is ready')
+routeVersion = 1
+rally.onUpdate(.1, .1)
+T.check(alignCalls == 0, 'alignment waits while vehicle is still moving (>2 m/s)')
+pos.speed = 0
+rally.onUpdate(.1, .1)
+T.check(alignCalls == 1 and alignedRot and alignedRot.dy > 0.9, 'aligns car to GPS route direction once settled')
+rally.onUpdate(.1, .1)
+T.check(alignCalls == 1, 'alignment runs only once per teleport')
+
+-- Bridge elevation preservation via castRayStatic
+local origPose, origGround = beamngEarth_api.pose, beamngEarth_api.groundHeight
+beamngEarth_api.pose = function() return { lat = 0, lon = 0, speed = 0, camera = false, z = 25, alt = 25, anchorLat = 0, anchorLon = 0 } end
+beamngEarth_api.groundHeight = function() return 0, 'terrain' end
+castRayStatic = function(origin) return origin.z - 24.8 end
+alignedPos, alignCalls = nil, 0
+T.check(rally.teleport(), 'teleport onto bridge for elevation check')
+rally.onBeamNGEarthTeleported()
+rally.onUpdate(1, 1)
+T.check(alignCalls == 1 and alignedPos and alignedPos.z > 24, 'bridge alignment stays on deck instead of dropping to terrain')
+castRayStatic = nil
+beamngEarth_api.pose, beamngEarth_api.groundHeight = origPose, origGround
+
+-- Ad-hoc Current GPS Route mode (select 0): ready without teleport, auto-checkpoints, skips personal bests
+T.check(rally.select(0) and rally.status().gpsMode == true and rally.status().routeReady == true and not rally.status().canTeleport,
+  'Current GPS Route is ready without teleport when a GPS route exists')
+local savedBefore = savedScores
+T.check(rally.start() and rally.status().state == 'countdown' and rally.status().checkpointCount >= 1,
+  'can start Current GPS Route directly without teleport')
+rally.onUpdate(3, 3)
+pos.lat, pos.speed = .0012, 100
+rally.onUpdate(1, 1)
+T.check(rally.status().state == 'finished' and savedScores == savedBefore and rally.status().canTeleport,
+  'ad-hoc GPS finish does not pollute saved personal bests and enables retry teleport')
+pos.speed = 0
+T.check(not rally.start(), 'cannot restart Current GPS Route while already at destination')
+T.check(rally.select(1) and rally.select(0) and not rally.status().canTeleport,
+  'switching stages clears stale adhocStage')
+
 print(string.format('earth rally: %d passed, %d failed', T.passed, T.failed))
 os.exit(T.failed == 0 and 0 or 1)

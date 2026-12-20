@@ -67,13 +67,18 @@ assert.equal(scope.selected, 2)
 assert.equal(scope.selectedStageName(), 'Second stage')
 scope.action('start')
 assert.ok(calls.some(code => code.includes('e.start()')))
-scope.action('race')
-assert.ok(calls.some(code => code.includes('e.race()')))
 assert.equal(scope.formatGap(40), '40 m ahead')
 assert.equal(scope.formatGap(-12.4), '12 m behind')
 assert.equal(scope.formatGap(2), 'level with you')
 assert.equal(scope.formatSpeed(25), '90 km/h')
-assert.match(factory().template, /action\('race'\)/)
+assert.ok(!/action\('race'\)/.test(factory().template))
+assert.ok(!/action\('reload'\)/.test(factory().template))
+assert.ok(!/toggleRacing\(\)/.test(factory().template))
+assert.ok(!/toggleRubberBand\(\)/.test(factory().template))
+assert.match(factory().template, /toggleAiMenu\(\)/)
+assert.equal(scope.showAiMenu, false)
+scope.toggleAiMenu()
+assert.equal(scope.showAiMenu, true)
 assert.match(factory().template, /toggleAvoidCars\(\)/)
 scope.toggleAvoidCars()
 assert.ok(calls.some(code => code.includes('e.setAvoidCars(false)')))
@@ -81,27 +86,8 @@ snapshot.avoidCars = false
 intervalCallback()
 scope.toggleAvoidCars()
 assert.ok(calls.some(code => code.includes('e.setAvoidCars(true)')))
-assert.match(factory().template, /toggleRacing\(\)/)
-scope.toggleRacing()
-assert.ok(calls.some(code => code.includes('e.setRacing(false)')))
-snapshot.racing = false
-intervalCallback()
-scope.toggleRacing()
-assert.ok(calls.some(code => code.includes('e.setRacing(true)')))
-assert.match(factory().template, /toggleRubberBand\(\)/)
-scope.toggleRubberBand()
-assert.ok(calls.some(code => code.includes('e.setRubberBand(true)')))
-snapshot.rubberBand = true
-intervalCallback()
-scope.toggleRubberBand()
-assert.ok(calls.some(code => code.includes('e.setRubberBand(false)')))
-assert.match(factory().template, /toggleGripAssist\(\)/)
-scope.toggleGripAssist()
-assert.ok(calls.some(code => code.includes('e.setGripAssist(true)')))
-snapshot.gripAssist = true
-intervalCallback()
-scope.toggleGripAssist()
-assert.ok(calls.some(code => code.includes('e.setGripAssist(false)')))
+assert.ok(!/toggleGripAssist\(\)/.test(factory().template))
+assert.ok(!/boostAccel/.test(factory().template))
 assert.match(factory().template, /toggleAiParams\(\)/)
 scope.toggleAiParams()
 assert.ok(calls.some(code => code.includes('e.setAiParams(false)')))
@@ -116,13 +102,13 @@ scope.toggleAiLab()
 assert.equal(scope.showAiLab, true)
 snapshot.ai = {
   turnForceCoef: 3.5, edgeDist: 0.0, awarenessForceCoef: 0.25,
-  lookAheadKv: 0.6, staticFrictionCoefMult: 1.05, boostAccel: 1.0, debugDraw: 'off'
+  lookAheadKv: 0.6, staticFrictionCoefMult: 1.05, debugDraw: 'off'
 }
 intervalCallback()
 scope.stepParam('turnForceCoef', 0.25)
 assert.ok(calls.some(code => code.includes('e.setParam("turnForceCoef", 3.75)')))
 scope.stepParam('boostAccel', -0.25)
-assert.ok(calls.some(code => code.includes('e.setParam("boostAccel", 0.75)')))
+assert.ok(!calls.some(code => code.includes('boostAccel')))
 scope.stepParam('notARealParam', 1)
 assert.ok(!calls.some(code => code.includes('notARealParam')))
 scope.cycleDebugDraw()
@@ -138,8 +124,11 @@ scope.applyPreset('evil')
 assert.ok(!calls.some(code => code.includes('e.applyPreset("evil")')))
 assert.match(factory().template, /setRivalCount\(1\)/)
 assert.match(factory().template, /cycleOpponentMode\(\)/)
+assert.equal(scope.rivalCount(), 0)
+scope.setRivalCount(-1)
+assert.ok(calls.some(code => code.includes('e.setRivalCount(0)')))
 scope.setRivalCount(1)
-assert.ok(calls.some(code => code.includes('e.setRivalCount(2)')))
+assert.ok(calls.some(code => code.includes('e.setRivalCount(1)')))
 snapshot.rivalCount = 5
 intervalCallback()
 scope.setRivalCount(1)
@@ -161,8 +150,48 @@ snapshot.ai.lineMargin = 0.55
 intervalCallback()
 scope.stepParam('lineMargin', 0.1)
 assert.ok(calls.some(code => code.includes('e.setParam("lineMargin", 0.65)')))
+snapshot.ai.aggStraightBonus = 0.35
+intervalCallback()
+scope.stepParam('aggStraightBonus', 0.05)
+assert.ok(calls.some(code => code.includes('e.setParam("aggStraightBonus", 0.4)')))
+snapshot.ai.aggStraightBonus = 0.1
+intervalCallback()
+scope.stepParam('aggStraightBonus', -0.05)
+assert.ok(calls.some(code => code.includes('e.setParam("aggStraightBonus", 0.1)')))
+snapshot.ai.aggStraightBonus = 0.9
+intervalCallback()
+scope.stepParam('aggStraightBonus', 0.05)
+assert.ok(calls.some(code => code.includes('e.setParam("aggStraightBonus", 0.9)')))
 scope.action('start();evil')
 assert.ok(!calls.some(code => code.includes('evil')))
+scope.selectStage(0)
+assert.ok(calls.some(code => code.includes('e.select(0)')))
+snapshot.selected = 0
+snapshot.gpsMode = true
+snapshot.gpsName = 'Mount Wilson'
+snapshot.state = 'idle'
+snapshot.message = 'Plot a route on the map, stop, then press Start.'
+snapshot.routeReady = true
+snapshot.canTeleport = false
+intervalCallback()
+assert.equal(scope.selectedStageName(), 'Current GPS: Mount Wilson')
+assert.equal(scope.canStart(), true)
+assert.equal(scope.canTeleport(), false)
+assert.match(scope.displayMessage(), /GPS route ready/)
+snapshot.message = 'Stage cancelled: vehicle destroyed.'
+intervalCallback()
+assert.equal(scope.displayMessage(), 'Stage cancelled: vehicle destroyed.')
+snapshot.held = true
+intervalCallback()
+assert.equal(scope.canStart(), false)
+snapshot.held = false
+snapshot.state = 'running'
+intervalCallback()
+assert.equal(scope.canStart(), false)
+snapshot.state = 'finished'
+snapshot.canTeleport = true
+intervalCallback()
+assert.equal(scope.canTeleport(), true)
 scope.selectStage(99)
 assert.ok(!calls.some(code => code.includes('e.select(99)')))
 handler()
