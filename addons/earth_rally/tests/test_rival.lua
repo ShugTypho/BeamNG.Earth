@@ -373,5 +373,65 @@ local mirror = roster.pick({ getID = function() return 77 end, JBeam = 'vivace',
 T.check(#mirror.specs == 3 and mirror.specs[1].model == 'vivace' and mirror.specs[3].model == 'vivace', 'mirror mode clones player model')
 _G.core_vehicles, _G.gameplay_vehiclePerformance = prevCV, prevPerf
 
+-- Online 450 m racing-line solver: Out-In-Out profile, corridor clamping, and toggle.
+local rl = require('earthRally/raceline')
+local cornerNodes, cornerIds = {}, {}
+local function addN(id, x, y, r)
+  cornerIds[#cornerIds + 1] = id
+  cornerNodes[id] = { pos = vec3(x, y, 0), radius = r, links = {} }
+end
+for k = 0, 10 do addN('s' .. k, 0, k * 10, 3.85) end
+for k = 1, 9 do
+  local a = k * (math.pi / 2) / 9
+  addN('c' .. k, 35 - 35 * math.cos(a), 100 + 35 * math.sin(a), 3.85)
+end
+for k = 1, 10 do addN('e' .. k, 35 + k * 10, 135, 3.85) end
+for i = 1, #cornerIds - 1 do
+  local u, v = cornerIds[i], cornerIds[i + 1]
+  local e = { inNode = u, outNode = v, inRadius = 3.85, outRadius = 3.85 }
+  cornerNodes[u].links[v] = e
+  cornerNodes[v].links[u] = e
+end
+local solved = rl.solve(cornerIds, cornerNodes, { x = 0, y = 0, z = 0 }, { carWidth = 2.0, safetyMargin = 0.55 })
+T.check(solved and solved.points and #solved.points >= 20, 'raceline produces resampled stations')
+local minA, maxA = 0, 0
+for _, p in ipairs(solved.points) do
+  if p.alpha < minA then minA = p.alpha end
+  if p.alpha > maxA then maxA = p.alpha end
+end
+T.check(minA < -0.5 and maxA > 1.5, 'raceline swings outside before turn-in and clips inside apex')
+-- alpha is measured from the smoothed spline; the corridor applies to the true offset from the OSM polyline.
+T.check(solved.maxOffset <= 2.31, 'raceline stays strictly within road corridor')
+T.check(solved.maxOffset >= 2.2, 'raceline uses the full corridor width (exact solve, not stuck near center)')
+-- Fast 90-degree sweeper (R = 150 m): long-wavelength out-in-out that iterative SOR from the centerline
+-- never converged on (apex stayed near the center). The exact solve must reach the inside edge.
+do
+  local sw, swIds = {}, {}
+  local function addS(id, x, y)
+    swIds[#swIds + 1] = id
+    sw[id] = { pos = vec3(x, y, 0), radius = 3.85, links = {} }
+  end
+  for k = 0, 10 do addS('a' .. k, 0, k * 10) end
+  for k = 1, 24 do
+    local a = k * (math.pi / 2) / 24
+    addS('b' .. k, 150 - 150 * math.cos(a), 100 + 150 * math.sin(a))
+  end
+  for k = 1, 10 do addS('d' .. k, 150 + k * 10, 250) end
+  for i = 1, #swIds - 1 do
+    local u, v = swIds[i], swIds[i + 1]
+    local e = { inNode = u, outNode = v, inRadius = 3.85, outRadius = 3.85 }
+    sw[u].links[v] = e
+    sw[v].links[u] = e
+  end
+  local swSol = rl.solve(swIds, sw, { x = 0, y = 0, z = 0 }, { carWidth = 2.0, safetyMargin = 0.55 })
+  local apex = 0
+  for _, p in ipairs(swSol and swSol.points or {}) do
+    if p.alpha > apex then apex = p.alpha end
+  end
+  T.check(swSol and apex >= 2.0 and swSol.maxOffset <= 2.31, 'fast sweeper apex reaches the inside edge')
+end
+T.check(rally.setRacingLine(true) and rally.status().racingLine == true, 'racingLine toggles on')
+T.check(rally.setRacingLine(false) and rally.status().racingLine == false, 'racingLine toggles off')
+
 print(string.format('earth rally rival: %d passed, %d failed', T.passed, T.failed))
 os.exit(T.failed == 0 and 0 or 1)

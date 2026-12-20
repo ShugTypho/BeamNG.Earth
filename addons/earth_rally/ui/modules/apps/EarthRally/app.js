@@ -58,6 +58,8 @@ angular.module('beamng.apps')
           '{{ data.rubberBand ? \'On\' : \'Off\' }}</button></div>' +
         '<div>Grip assist: <button ng-click="toggleGripAssist()" ng-disabled="busy">' +
           '{{ data.gripAssist ? \'On\' : \'Off\' }}</button></div>' +
+        '<div>Racing line: <button ng-click="toggleRacingLine()" ng-disabled="busy">' +
+          '{{ data.racingLine ? \'On\' : \'Off\' }}</button></div>' +
         '<div>AI skill params: <button ng-click="toggleAiParams()" ng-disabled="busy">' +
           '{{ data.aiParams !== false ? \'On\' : \'Off\' }}</button> ' +
           '<button ng-click="toggleAiLab()">{{ showAiLab ? \'Hide AI Lab\' : \'AI Lab\' }}</button></div>' +
@@ -87,6 +89,9 @@ angular.module('beamng.apps')
           '<div>Boost (m/s&sup2;): <button ng-click="stepParam(\'boostAccel\', -0.25)" ng-disabled="busy">-</button> ' +
             '{{ aiParam(\'boostAccel\', 1.0) | number:2 }} ' +
             '<button ng-click="stepParam(\'boostAccel\', 0.25)" ng-disabled="busy">+</button></div>' +
+          '<div>Line margin (m): <button ng-click="stepParam(\'lineMargin\', -0.10)" ng-disabled="busy">-</button> ' +
+            '{{ aiParam(\'lineMargin\', 0.25) | number:2 }} ' +
+            '<button ng-click="stepParam(\'lineMargin\', 0.10)" ng-disabled="busy">+</button></div>' +
           '<div ng-if="data.aiTest && data.aiTest.last" style="margin-top:6px;color:#cbd5e1">' +
             'Last AI run ({{ data.aiTest.last.reason }}): ' +
             '{{ data.aiTest.last.avgKmh }} avg / {{ data.aiTest.last.maxKmh }} max km/h &middot; ' +
@@ -123,6 +128,7 @@ angular.module('beamng.apps')
         lookAheadKv: [0.3, 1.0],
         staticFrictionCoefMult: [0.75, 1.5],
         boostAccel: [0, 3],
+        lineMargin: [0.0, 1.5],
       }
       var DEBUG_MODES = ['off', 'trajectory', 'speeds']
       var PRESETS = ['stock', 'rally', 'grip']
@@ -235,6 +241,9 @@ angular.module('beamng.apps')
       }
       scope.toggleAiParams = function () {
         call('setAiParams', scope.data.aiParams === false ? 'true' : 'false')
+      }
+      scope.toggleRacingLine = function () {
+        call('setRacingLine', scope.data.racingLine ? 'false' : 'true')
       }
       scope.toggleAiLab = function () {
         scope.showAiLab = !scope.showAiLab

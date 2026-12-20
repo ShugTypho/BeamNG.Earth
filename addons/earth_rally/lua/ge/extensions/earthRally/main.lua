@@ -276,7 +276,8 @@ function M.status()
     scoreWarning = scoreWarning, race = M.raceStatus(), watchMode = watchMode,
     rivalCount = rivalCount, opponentMode = opponentMode, raceClass = raceClass, racePlayerPI = racePlayerPI,
     aggression = rs.aggression, avoidCars = rs.avoidCars, racing = rs.racing, rubberBand = rs.rubberBand,
-    gripAssist = rs.gripAssist, aiParams = rs.aiParams, ai = rival.aiConfig(), aiTest = aitest.summary() }
+    gripAssist = rs.gripAssist, aiParams = rs.aiParams, racingLine = rs.racingLine,
+    ai = rival.aiConfig(), aiTest = aitest.summary() }
 end
 
 function M.setAggression(value) return applyToRivals(function(r) return r.setAggression(value) end) end
@@ -285,6 +286,7 @@ function M.setRacing(value) return applyToRivals(function(r) return r.setRacing(
 function M.setRubberBand(value) return applyToRivals(function(r) return r.setRubberBand(value) end) end
 function M.setGripAssist(value) return applyToRivals(function(r) return r.setGripAssist(value) end) end
 function M.setAiParams(value) return applyToRivals(function(r) return r.setAiParams(value) end) end
+function M.setRacingLine(value) return applyToRivals(function(r) return r.setRacingLine(value) end) end
 function M.setParam(name, value) return applyToRivals(function(r) return r.setParam(name, value) end) end
 function M.setDebugDraw(mode) return applyToRivals(function(r) return r.setDebugDraw(mode) end) end
 function M.applyPreset(name) return applyToRivals(function(r) return r.applyPreset(name) end) end

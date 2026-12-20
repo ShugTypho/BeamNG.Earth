@@ -49,14 +49,16 @@
     },
     {
       "name": "Mahe",
-      "start": { "lat": -4.781258, "lon": 55.521356 },
+      "start": { "lat": -4.780911, "lon": 55.522290 },
       "checkpoints": [
-        { "name": "Checkpoint 1", "lat": -4.564770, "lon": 55.444694, "radius": 20 },
-        { "name": "Checkpoint 2", "lat": -4.622615, "lon": 55.437425, "radius": 20 },
-        { "name": "Checkpoint 3", "lat": -4.654311, "lon": 55.444345, "radius": 20 },
-        { "name": "Checkpoint 4", "lat": -4.666695, "lon": 55.420189, "radius": 20 },
-        { "name": "Checkpoint 5", "lat": -4.723239, "lon": 55.479498, "radius": 20 },
-        { "name": "Finish", "lat": -4.781450, "lon": 55.520396, "radius": 20 }
+        { "name": "Checkpoint 1", "lat": -4.675526, "lon": 55.519377, "radius": 20 },
+        { "name": "Checkpoint 2", "lat": -4.564577, "lon": 55.443878, "radius": 20 },
+        { "name": "Checkpoint 3", "lat": -4.622327, "lon": 55.436604, "radius": 20 },
+        { "name": "Checkpoint 4", "lat": -4.654498, "lon": 55.440794, "radius": 20 },
+        { "name": "Checkpoint 5", "lat": -4.666429, "lon": 55.426927, "radius": 20 },
+        { "name": "Checkpoint 6", "lat": -4.732267, "lon": 55.492887, "radius": 20 },
+        { "name": "Checkpoint 7", "lat": -4.768701, "lon": 55.485849, "radius": 20 },
+        { "name": "Finish", "lat": -4.781376, "lon": 55.520841, "radius": 20 }
       ]
     },
     {
