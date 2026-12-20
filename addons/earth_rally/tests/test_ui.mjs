@@ -150,6 +150,17 @@ assert.ok(calls.some(code => code.includes('e.setOpponentMode("mirror")')))
 snapshot.opponentMode = 'A'
 intervalCallback()
 assert.equal(scope.opponentModeLabel(), 'Class A')
+assert.match(factory().template, /toggleRacingLine\(\)/)
+scope.toggleRacingLine()
+assert.ok(calls.some(code => code.includes('e.setRacingLine(true)')))
+snapshot.racingLine = true
+intervalCallback()
+scope.toggleRacingLine()
+assert.ok(calls.some(code => code.includes('e.setRacingLine(false)')))
+snapshot.ai.lineMargin = 0.55
+intervalCallback()
+scope.stepParam('lineMargin', 0.1)
+assert.ok(calls.some(code => code.includes('e.setParam("lineMargin", 0.65)')))
 scope.action('start();evil')
 assert.ok(!calls.some(code => code.includes('evil')))
 scope.selectStage(99)

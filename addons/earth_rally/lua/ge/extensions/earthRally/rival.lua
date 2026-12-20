@@ -1,5 +1,6 @@
 local M = {}
 local stages = require('earthRally/stages')
+local raceline = require('earthRally/raceline')
 local EARTH_M = 6371000
 
 M.CHAIN_STEP_M = 25
@@ -36,6 +37,17 @@ M.AVOID_CARS = true
 M.RACING = true
 M.RUBBER_BAND = false
 M.GRIP_ASSIST = false
+M.RACING_LINE = false
+M.LINE_MARGIN = raceline.DEFAULT_MARGIN
+-- Receding horizon: keep a fixed lookahead reserve at the far end of the ~400 m streamed window so the
+-- free far boundary only shapes the near line and is re-solved once more road streams in.
+M.RL_RESERVE_M = 100
+-- Dynamic curvature-scheduled aggression: push harder on straights/fast sweepers where static 1.0 is
+-- timid, and back off slightly before tight corners so the AI never overshoots off-road.
+M.AGG_STRAIGHT_BONUS = 0.35
+M.AGG_TIGHT_DROP = 0.00
+M.AGG_KAPPA_FAST = 0.008   -- R >= 125 m: full straight/sweeper bonus
+M.AGG_KAPPA_TIGHT = 0.022  -- R <= 45 m: floor at base aggression (1.00)
 M.DOWNFORCE_COEF = 0.002
 M.DOWNFORCE_MAX = 4.0
 M.SLIP_DEADZONE = 1.5
@@ -48,7 +60,7 @@ M.TURN_FORCE = 3.5
 M.EDGE_DIST = 0.0
 M.AWARENESS_FORCE = 0.25
 M.LOOK_AHEAD_KV = 0.60
-M.FRICTION_MULT = 1.05
+M.FRICTION_MULT = 1.10
 M.GRACE_S = 6
 M.STUCK_SPEED = 2
 M.STUCK_S = 4
@@ -154,15 +166,13 @@ function M.paceSpeed(gapVal, playerSpeed)
   return hi + t * (lo - hi)
 end
 
--- Safe exit speed (m/s) for the tail waypoint of a rolling chain, computed from 3-point Menger curvature
--- around distance s. Prevents stock AI dead-end braking (0 m/s) on straights without overcooking corners.
-function M.tailSpeed(track, s)
-  if not (track and track.total) then return M.TAIL_SPEED_MAX end
-  local w = 20
+-- 3-point Menger curvature (1/m) of the GPS track around distance s.
+local function trackKappaAt(track, s, halfW)
+  local w = halfW or 20
   local s1 = math.max(0, math.min(track.total, s))
   local s0 = math.max(0, s1 - w)
   local s2 = math.min(track.total, s1 + w)
-  if s2 - s0 < 10 then return M.TAIL_SPEED_MAX end
+  if s2 - s0 < 10 then return 0 end
   local p0, p1, p2 = M.pointAt(track, s0), M.pointAt(track, s1), M.pointAt(track, s2)
   local ax, ay = offset(p0, p1)
   local bx, by = offset(p2, p1)
@@ -171,11 +181,41 @@ function M.tailSpeed(track, s)
   local cx, cy = bx - ax, by - ay
   local c = math.sqrt(cx * cx + cy * cy)
   local denom = a * b * c
-  if denom < 1e-3 then return M.TAIL_SPEED_MAX end
-  local kappa = 2 * math.abs(ay * bx - ax * by) / denom
+  if denom < 1e-3 then return 0 end
+  return 2 * math.abs(ay * bx - ax * by) / denom
+end
+
+-- Safe exit speed (m/s) for the tail waypoint of a rolling chain, computed from 3-point Menger curvature
+-- around distance s. Prevents stock AI dead-end braking (0 m/s) on straights without overcooking corners.
+function M.tailSpeed(track, s)
+  if not (track and track.total) then return M.TAIL_SPEED_MAX end
+  local kappa = trackKappaAt(track, s, 20)
   if kappa < 1e-4 then return M.TAIL_SPEED_MAX end
   local v = math.sqrt(M.TAIL_GRIP / kappa)
   return math.max(M.TAIL_SPEED_MIN, math.min(M.TAIL_SPEED_MAX, v))
+end
+
+-- Peak upcoming track curvature (1/m) over a speed-scaled lookahead window (100-180 m).
+function M.curvatureAhead(track, s, speed)
+  if not (track and track.total and s) then return 0 end
+  local lookM = math.max(100, math.min(180, (speed or 25) * 4.5))
+  local maxK = 0
+  local step = 20
+  for d = 15, lookM, step do
+    local at = s + d
+    if at > track.total then break end
+    local k = trackKappaAt(track, at, 20)
+    if k > maxK then maxK = k end
+  end
+  return maxK
+end
+
+-- Scale base aggression up on straights/fast sweepers and down before tight corners.
+function M.scheduledAggression(baseAgg, maxKappa)
+  local span = M.AGG_KAPPA_TIGHT - M.AGG_KAPPA_FAST
+  local t = span > 1e-6 and math.max(0, math.min(1, ((maxKappa or 0) - M.AGG_KAPPA_FAST) / span)) or 0
+  local delta = M.AGG_STRAIGHT_BONUS * (1 - t) - M.AGG_TIGHT_DROP * t
+  return math.max(M.AGGRESSION_MIN, math.min(M.AGGRESSION_MAX, baseAgg + delta))
 end
 
 local function speedSnippet(cap)
@@ -194,6 +234,7 @@ local PARAM_LIMITS = {
   lookAheadKv = { 0.3, 1.0 },
   staticFrictionCoefMult = { 0.75, 1.5 },
   boostAccel = { 0, 3 },
+  lineMargin = { raceline.MARGIN_MIN, raceline.MARGIN_MAX },
 }
 
 local DEBUG_MODES = { off = true, trajectory = true, speeds = true }
@@ -202,20 +243,38 @@ local function debugDrawSnippet(mode)
   return string.format("if ai.setVehicleDebugMode then ai.setVehicleDebugMode({debugMode='%s'}) end", mode)
 end
 
+-- Release the vehicle-side mapmgr.setMap hold (used on rebase, Racing line Off, respawn, or despawn)
+-- and flush any deferred navgraph swap so stock mapmgr state stays completely clean.
+local RL_RELEASE_CMD =
+  "_earthRallyRLHold=false; "
+  .. "local md=mapmgr and mapmgr.mapData; "
+  .. "if md and _earthRallyRLMap==md and _earthRallyRLIds then "
+  .. "for i=1,#_earthRallyRLIds do local nid=_earthRallyRLIds[i]; md.graph[nid]=nil; md.positions[nid]=nil; md.radius[nid]=nil end; "
+  .. "_earthRallyRLIds=nil; _earthRallyRLMap=nil; _earthRallyRLTailId=nil end; "
+  .. "if _earthRallyDeferredSerial and _earthRallyOrigSetMap then "
+  .. "local s=_earthRallyDeferredSerial; _earthRallyDeferredSerial=nil; _earthRallyOrigSetMap(s) "
+  .. "elseif mapmgr and mapmgr.requestMap then mapmgr.requestMap() end"
+
+local RL_RESTORE_CMD =
+  RL_RELEASE_CMD
+  .. "; if _earthRallyOrigSetMap and mapmgr then mapmgr.setMap=_earthRallyOrigSetMap; _earthRallyOrigSetMap=nil end"
+
 function M.new()
   local self = {}
   local id, state, age, track, cps, cpS, owned
   local label, className, pi, aggressionOffset, driveOffset
   local nextCp, prev, splits, finishTime, gap
-  local hint, playerHint, driveTimer, speedTimer, respawnWait, staleCooldown, planEnd, lastChain, lastRawIds, lastTail, lastSpeedCap, prevFwdSpeed, holding, assisted, logging
+  local hint, playerHint, driveTimer, speedTimer, respawnWait, staleCooldown, planEnd, lastChain, lastRawIds, lastTail, rlCommitted, rlCommittedEndS, rlForceStart, lastSpeedCap, lastSentAgg, prevFwdSpeed, holding, assisted, logging
   local grace, stuckT, flipT, kick
-  local crashes, replanSeq, lastDiag, lastS, lastSpeed, lastVLat, lastRoadDist
+  local crashes, replanSeq, rlAppends, rlRestarts, mapSwaps, lastDiag, lastS, lastSpeed, lastVLat, lastRoadDist
   local aggression = M.AGGRESSION
   local avoidCars = M.AVOID_CARS
   local racing = M.RACING
   local rubberBand = M.RUBBER_BAND
   local gripAssist = M.GRIP_ASSIST
   local aiParams = M.USE_AI_PARAMS
+  local racingLine = M.RACING_LINE
+  local lineMargin = M.LINE_MARGIN
   local boostAccel = M.BOOST_ACCEL
   local debugDraw = M.DEBUG_DRAW
   local params = {
@@ -231,10 +290,10 @@ function M.new()
     label, className, pi, aggressionOffset, driveOffset = nil, nil, nil, 0, 0
     nextCp, prev, splits, finishTime, gap = 1, nil, {}, nil, nil
     hint, playerHint, driveTimer, speedTimer, respawnWait, staleCooldown = nil, nil, 0, 0, 0, 0
-    planEnd, lastChain, lastRawIds, lastTail, lastSpeedCap, prevFwdSpeed, holding, assisted = nil, nil, nil, nil, nil, nil, false, false
+    planEnd, lastChain, lastRawIds, lastTail, rlCommitted, rlCommittedEndS, rlForceStart, lastSpeedCap, prevFwdSpeed, holding, assisted = nil, nil, nil, nil, nil, nil, false, nil, nil, false, false
     logging = false
     grace, stuckT, flipT, kick = 0, 0, 0, nil
-    crashes, replanSeq, lastDiag, lastS, lastSpeed, lastVLat, lastRoadDist = 0, 0, nil, 0, 0, 0, nil
+    crashes, replanSeq, rlAppends, rlRestarts, mapSwaps, lastDiag, lastS, lastSpeed, lastVLat, lastRoadDist = 0, 0, 0, 0, 0, nil, 0, 0, 0, nil
   end
   reset()
 
@@ -244,8 +303,13 @@ function M.new()
 
   local function paramsSnippet()
     if not aiParams then return '' end
+    if racingLine then
+      return string.format(
+        'if ai.setParameters then ai.setParameters({edgeDist=%.2f, turnForceCoef=0, springForceIntegratorDispLim=0, awarenessForceCoef=%.2f, lookAheadKv=%.2f, staticFrictionCoefMult=%.2f}) end; ',
+        params.edgeDist, params.awarenessForceCoef, params.lookAheadKv, params.staticFrictionCoefMult)
+    end
     return string.format(
-      'if ai.setParameters then ai.setParameters({edgeDist=%.2f, turnForceCoef=%.2f, awarenessForceCoef=%.2f, lookAheadKv=%.2f, staticFrictionCoefMult=%.2f}) end; ',
+      'if ai.setParameters then ai.setParameters({edgeDist=%.2f, turnForceCoef=%.2f, springForceIntegratorDispLim=0.1, awarenessForceCoef=%.2f, lookAheadKv=%.2f, staticFrictionCoefMult=%.2f}) end; ',
       params.edgeDist, params.turnForceCoef, params.awarenessForceCoef, params.lookAheadKv, params.staticFrictionCoefMult)
   end
 
@@ -478,6 +542,8 @@ function M.new()
                 chain[#chain + 1] = string.format('%q', tostring(id))
               end
               if valid and #rawIds >= 2 then
+                local fullIds = {}
+                for i = 1, #rawIds do fullIds[i] = rawIds[i] end
                 local leadM = math.max(M.NODE_MIN_AHEAD_M, (speed or 0) * 1.0)
                 while #rawIds > 2 do
                   local ns = nodeProgress(rawIds[1], hint)
@@ -520,6 +586,7 @@ function M.new()
                     if not bestNext then break end
                     seen[bestNext] = true
                     rawIds[#rawIds + 1] = bestNext
+                    fullIds[#fullIds + 1] = bestNext
                     chain[#chain + 1] = string.format('%q', tostring(bestNext))
                     local nxtN = nodes[bestNext]
                     fdx, fdy = normalize(nxtN.pos.x - curN.pos.x, nxtN.pos.y - curN.pos.y)
@@ -527,7 +594,7 @@ function M.new()
                   end
                   endS = math.max(endS, track.total)
                 end
-                return rawIds, chain, endS
+                return rawIds, chain, endS, fullIds
               end
             end
           end
@@ -544,14 +611,17 @@ function M.new()
   -- connected edge walking and then route sampling when the rival is off the graph.
   local function steer(a, obj, s, pos, speed, cap, playerSpeed)
     local horizon = math.max(M.REPLAN_BELOW_M, (speed or 0) * 6)
-    local needReplan = not planEnd or (planEnd < track.total and planEnd - s <= horizon)
+    local activeEnd = (racingLine and rlCommittedEndS) or planEnd
+    local needReplan = not activeEnd or (planEnd and planEnd < track.total and activeEnd - s <= horizon) or (not planEnd)
     local src, nodeCount = 'keep', 0
+    local rlAppendPts = nil
+    local rlDoRestart = false
     if needReplan then
       local mp = rawget(_G, 'map')
       if not (mp and mp.getMap and mp.findClosestRoad) then return end
       local nodes = mp.getMap().nodes
       local dx, dy = direction(a, track, s)
-      local rawIds, chain, endS = pathGraph(a, nodes, mp, s, pos, dx, dy, speed)
+      local rawIds, chain, endS, fullIds = pathGraph(a, nodes, mp, s, pos, dx, dy, speed)
       if rawIds then
         src = 'getPath'
       else
@@ -612,6 +682,102 @@ function M.new()
       lastRawIds = rawIds
       lastChain = table.concat(chain, ',')
       lastTail = rawIds[#rawIds]
+      local rlIds = fullIds or rawIds
+      if racingLine and src ~= 'sample' and #rlIds >= 2 then
+        local carW = raceline.DEFAULT_CAR_WIDTH
+        if obj.getInitialWidth then
+          local okW, w = pcall(obj.getInitialWidth, obj)
+          if okW and type(w) == 'number' and w > 0.5 and w < 5 then carW = w end
+        end
+        local startLead = math.max(15, (speed or 0) * 0.45)
+        local atFinish = endS and endS >= track.total - 20
+        local extending = (not rlForceStart) and rlCommitted and #rlCommitted >= 2 and rlCommittedEndS and rlCommittedEndS > s + startLead
+        if extending then
+          local tail = rlCommitted[#rlCommitted]
+          local prevTail = rlCommitted[#rlCommitted - 1]
+          local rl = raceline.solve(rlIds, nodes, pos, {
+            carWidth = carW,
+            safetyMargin = lineMargin,
+            pinStart = { x = tail.x, y = tail.y, prevX = prevTail.x, prevY = prevTail.y },
+            groundZ = function(gx, gy, fz) return groundZ(a, gx, gy, fz) end,
+          })
+          if rl and rl.points and #rl.points >= 2 then
+            local commitCut
+            if atFinish then
+              commitCut = rl.totalLen
+            elseif rl.totalLen >= M.RL_RESERVE_M + 30 then
+              commitCut = rl.totalLen - M.RL_RESERVE_M
+            elseif rlCommittedEndS - s < 160 then
+              commitCut = math.max(rl.totalLen - 35, 30)
+            else
+              commitCut = 0
+            end
+            local tx, ty = normalize(tail.x - prevTail.x, tail.y - prevTail.y)
+            local app = {}
+            local firstOk = false
+            for i = 2, #rl.points do
+              local pt = rl.points[i]
+              if pt.s >= 3.0 and pt.s <= commitCut then
+                -- Never append a station behind the committed tail (guards against backward zig-zag seams).
+                if not firstOk and tx then
+                  local fwd = (pt.x - tail.x) * tx + (pt.y - tail.y) * ty
+                  if fwd <= 2.0 then
+                    pt = nil
+                  else
+                    firstOk = true
+                  end
+                end
+                if pt then
+                  local entry = { x = pt.x, y = pt.y, z = pt.z, r = pt.r, s = rlCommittedEndS + pt.s }
+                  rlCommitted[#rlCommitted + 1] = entry
+                  app[#app + 1] = entry
+                end
+              end
+            end
+            if #app >= 1 then
+              rlAppendPts = app
+              rlCommittedEndS = rlCommitted[#rlCommitted].s
+              rlAppends = rlAppends + 1
+            end
+          end
+        else
+          local rl = raceline.solve(rlIds, nodes, pos, {
+            carWidth = carW,
+            safetyMargin = lineMargin,
+            groundZ = function(gx, gy, fz) return groundZ(a, gx, gy, fz) end,
+          })
+          if rl and rl.points and #rl.points >= 4 then
+            local commitCut = atFinish and rl.totalLen
+              or math.max(rl.totalLen - M.RL_RESERVE_M, startLead + 80)
+            local fresh = {}
+            for i = 1, #rl.points do
+              local pt = rl.points[i]
+              if pt.s >= startLead and pt.s <= commitCut then
+                fresh[#fresh + 1] = { x = pt.x, y = pt.y, z = pt.z, r = pt.r, s = s + pt.s }
+              end
+            end
+            if #fresh >= 3 then
+              rlCommitted = fresh
+              rlCommittedEndS = fresh[#fresh].s
+              rlForceStart = false
+              rlDoRestart = true
+              rlRestarts = rlRestarts + 1
+            else
+              rlCommitted, rlCommittedEndS = nil, nil
+            end
+          else
+            rlCommitted, rlCommittedEndS = nil, nil
+          end
+        end
+        -- Prune old committed stations well behind the car so the table stays compact.
+        if rlCommitted then
+          while #rlCommitted > 6 and rlCommitted[1].s < s - 20 do
+            table.remove(rlCommitted, 1)
+          end
+        end
+      elseif not racingLine then
+        rlCommitted, rlCommittedEndS, rlForceStart = nil, nil, false
+      end
     elseif lastRawIds and #lastRawIds > 2 then
       -- Trim passed prefix nodes before sending the heartbeat, so if a mapmgr.mapData reload
       -- (_earthRallyMap ~= md) restarts driveUsingPath, wp[1] is never behind the car.
@@ -639,32 +805,110 @@ function M.new()
           lastChain = table.concat(rebuilt, ',')
         end
       end
+      if rlCommitted then
+        while #rlCommitted > 6 and rlCommitted[1].s < s - 20 do
+          table.remove(rlCommitted, 1)
+        end
+      end
     end
     if not lastChain then return end
     local tailV = M.tailSpeed(track, planEnd or s)
+    local effRunway = ((racingLine and rlCommittedEndS) or planEnd or s) - s
     if needReplan then
       replanSeq = replanSeq + 1
-      lastDiag = { runway = planEnd and (planEnd - s) or 0, tailV = tailV, src = src, replanSeq = replanSeq }
+      lastDiag = { runway = effRunway, tailV = tailV, src = src, replanSeq = replanSeq,
+        rlAppends = rlAppends, rlRestarts = rlRestarts, mapSwaps = mapSwaps }
     elseif lastDiag then
-      lastDiag.runway = planEnd and (planEnd - s) or 0
+      lastDiag.runway = effRunway
       lastDiag.tailV = tailV
+      lastDiag.rlAppends = rlAppends
+      lastDiag.rlRestarts = rlRestarts
+      lastDiag.mapSwaps = mapSwaps
     else
-      lastDiag = { runway = planEnd and (planEnd - s) or 0, tailV = tailV, src = src, replanSeq = replanSeq }
+      lastDiag = { runway = effRunway, tailV = tailV, src = src, replanSeq = replanSeq,
+        rlAppends = rlAppends, rlRestarts = rlRestarts, mapSwaps = mapSwaps }
     end
     if M.DEBUG_LOG and logging and log then
       log('I', 'earthRally', string.format(
-        'rival: gap=%+.0f pSpd=%.1f rSpd=%.1f cap=%s tailV=%.0f runway=%.0f nodes=%d src=%s replan=%s',
+        'rival: gap=%+.0f pSpd=%.1f rSpd=%.1f cap=%s tailV=%.0f runway=%.0f nodes=%d src=%s replan=%s rl=%s app=%d rst=%d swap=%d',
         gap or 0, playerSpeed or 0, speed or 0, cap and string.format('%.1f', cap) or 'off',
-        tailV, planEnd and (planEnd - s) or 0, nodeCount, src, tostring(needReplan)))
+        tailV, effRunway, nodeCount, src, tostring(needReplan), tostring(rlCommitted ~= nil), rlAppends, rlRestarts, mapSwaps))
     end
     if needReplan then lastSpeedCap = cap end
     local targetSpeed = cap or M.UNLIMITED_SPEED
     local rbMode = rubberBand and 'rubberBand' or 'off'
-    local effAgg = effectiveAggression()
+    local effAgg = rubberBand and effectiveAggression() or M.scheduledAggression(effectiveAggression(), M.curvatureAhead(track, s, speed))
     local paramsArg = paramsSnippet()
     local dbgArg = debugDraw ~= 'off' and (debugDrawSnippet(debugDraw) .. '; ') or ''
+    if racingLine and rlCommitted and #rlCommitted >= 3 then
+      local startLead = math.max(15, (speed or 0) * 0.45)
+      local restartSlice = {}
+      for i = 1, #rlCommitted do
+        if rlCommitted[i].s >= s + startLead or (#rlCommitted - i < 3) then
+          restartSlice[#restartSlice + 1] = rlCommitted[i]
+        end
+      end
+      if #restartSlice >= 3 then
+        local function packPts(list)
+          local flat = {}
+          for i = 1, #list do
+            local pt = list[i]
+            flat[#flat + 1] = string.format('%.2f,%.2f,%.2f,%.2f', pt.x, pt.y, pt.z, pt.r)
+          end
+          return table.concat(flat, ',')
+        end
+        local fullStr = packPts(restartSlice)
+        local appStr = rlAppendPts and packPts(rlAppendPts) or ''
+        command(obj, string.format(
+          "if not _earthRallyOrigSetMap and mapmgr and mapmgr.setMap then "
+            .. "_earthRallyOrigSetMap=mapmgr.setMap; "
+            .. "mapmgr.setMap=function(serial) "
+            .. "if _earthRallyRLHold and mapmgr.mapData and mapmgr.mapData.graph then _earthRallyDeferredSerial=serial; return end; "
+            .. "_earthRallyDeferredSerial=nil; return _earthRallyOrigSetMap(serial) end end; "
+            .. "local md=mapmgr and mapmgr.mapData; "
+            .. "if not (md and md.graph) then _earthRallyRLHold=false; if mapmgr and mapmgr.requestMap then mapmgr.requestMap() end "
+            .. "elseif (not %s) and ai.mode=='manual' and _earthRallyMap==md and _earthRallyRLMap==md and _earthRallyRLTailId then "
+            .. "_earthRallyRLHold=true; "
+            .. "local apts={%s}; if #apts>=4 then "
+            .. "_earthRallyRLSeq=(_earthRallyRLSeq or 0)+1; local pfx='__erl'.._earthRallyRLSeq..'_'; "
+            .. "local suf={_earthRallyRLTailId}; local prevId,prevP,prevR=_earthRallyRLTailId,_earthRallyRLTailPos,_earthRallyRLTailRad; "
+            .. "for i=1,#apts,4 do local k=(i+3)/4; local nid=pfx..k; "
+            .. "local p=vec3(apts[i],apts[i+1],apts[i+2]); local r=apts[i+3]; "
+            .. "md:setPointPositionRadius(nid,p,r); "
+            .. "local d=p:distance(prevP); if d<0.1 then d=0.1 end; "
+            .. "md:uniEdge(prevId,nid,d,1,200,nil,false,false,prevP,prevR,p,r); "
+            .. "suf[#suf+1]=nid; _earthRallyRLIds[#_earthRallyRLIds+1]=nid; prevId,prevP,prevR=nid,p,r end; "
+            .. "_earthRallyRLTailId, _earthRallyRLTailPos, _earthRallyRLTailRad = prevId, prevP, prevR; "
+            .. "ai.setPath(suf) end "
+            .. "else "
+            .. "local oldIds=(_earthRallyRLMap==md) and _earthRallyRLIds or nil; "
+            .. "_earthRallyRLSeq=(_earthRallyRLSeq or 0)+1; local pfx='__erl'.._earthRallyRLSeq..'_'; "
+            .. "local pts={%s}; local ids={}; local prevId,prevP,prevR; "
+            .. "for i=1,#pts,4 do local k=(i+3)/4; local nid=pfx..k; "
+            .. "local p=vec3(pts[i],pts[i+1],pts[i+2]); local r=pts[i+3]; "
+            .. "md:setPointPositionRadius(nid,p,r); ids[k]=nid; "
+            .. "if prevId then local d=p:distance(prevP); if d<0.1 then d=0.1 end; "
+            .. "md:uniEdge(prevId,nid,d,1,200,nil,false,false,prevP,prevR,p,r) end; "
+            .. "prevId,prevP,prevR=nid,p,r end; "
+            .. "_earthRallyRLHold=true; "
+            .. "ai.driveUsingPath{path=ids, driveInLane='off', avoidCars='%s', aggression=%.2f, routeSpeedMode='limit', routeSpeed=%.2f, turnForceCoef=0, springForceIntegratorDispLim=0}; "
+            .. "ai.setAggression(%.2f); "
+            .. "if ai.setAggressionMode then ai.setAggressionMode('%s') end; "
+            .. "%s"
+            .. "if ai.setParameters then ai.setParameters({turnForceCoef=0, springForceIntegratorDispLim=0}) end; "
+            .. "%s"
+            .. "if ai.setRacing then ai.setRacing(%s) end; "
+            .. "if oldIds then for i=1,#oldIds do local nid=oldIds[i]; md.graph[nid]=nil; md.positions[nid]=nil; md.radius[nid]=nil end end; "
+            .. "_earthRallyRLIds=ids; _earthRallyRLMap=md; _earthRallyRLTailId=prevId; _earthRallyRLTailPos=prevP; _earthRallyRLTailRad=prevR; _earthRallyMap=md end",
+          rlDoRestart and 'true' or 'false', appStr, fullStr,
+          avoidCars and 'on' or 'off', effAgg, targetSpeed,
+          effAgg, rbMode, paramsArg, dbgArg, racing and 'true' or 'false'))
+        return
+      end
+    end
     command(obj, string.format(
-      "local md=mapmgr and mapmgr.mapData; local wp={%s}; local ok=md and md.graph~=nil; "
+      "if _earthRallyRLHold then " .. RL_RELEASE_CMD .. " end; "
+        .. "local md=mapmgr and mapmgr.mapData; local wp={%s}; local ok=md and md.graph~=nil; "
         .. "if ok then for i=1,#wp do if not md.graph[wp[i]] then ok=false break end end end; "
         .. "if not ok then if md and md.graph and _earthRallyMap==md then "
         .. "obj:queueGameEngineLua('if earthRally_main and earthRally_main.onRivalStalePath then earthRally_main.onRivalStalePath(%s) end') "
@@ -675,7 +919,10 @@ function M.new()
         .. "if ai.setAggressionMode then ai.setAggressionMode('%s') end; "
         .. "%s"
         .. "%s"
-        .. "if ai.setRacing then ai.setRacing(%s) end; _earthRallyMap=md end",
+        .. "if ai.setRacing then ai.setRacing(%s) end; "
+        .. "if _earthRallyRLMap==md and _earthRallyRLIds then "
+        .. "for i=1,#_earthRallyRLIds do local nid=_earthRallyRLIds[i]; md.graph[nid]=nil; md.positions[nid]=nil; md.radius[nid]=nil end; "
+        .. "_earthRallyRLIds=nil; _earthRallyRLMap=nil; _earthRallyRLTailId=nil end; _earthRallyMap=md end",
       lastChain, tostring(id or ''), needReplan and 'true' or 'false', tailV, avoidCars and 'on' or 'off', effAgg, targetSpeed,
       effAgg, rbMode, paramsArg, dbgArg, racing and 'true' or 'false'))
   end
@@ -686,6 +933,14 @@ function M.new()
     if not changed then return end
     lastSpeedCap = cap
     command(obj, speedSnippet(cap))
+  end
+
+  local function applyAggression(obj, s, speed)
+    if rubberBand then return end
+    local target = M.scheduledAggression(effectiveAggression(), M.curvatureAhead(track, s, speed))
+    if lastSentAgg and math.abs(target - lastSentAgg) < 0.02 then return end
+    lastSentAgg = target
+    command(obj, string.format('ai.setAggression(%.2f)', target))
   end
 
   local function applyGripAssist(obj, dtSim)
@@ -744,7 +999,7 @@ function M.new()
   end
 
   local function hold(obj)
-    holding, planEnd, lastChain, lastRawIds, lastTail, lastSpeedCap, prevFwdSpeed = true, nil, nil, nil, nil, nil, nil
+    holding, planEnd, lastChain, lastRawIds, lastTail, rlCommitted, rlCommittedEndS, rlForceStart, lastSpeedCap, prevFwdSpeed = true, nil, nil, nil, nil, nil, nil, false, nil, nil
     command(obj, "ai.setMode('stop')")
   end
 
@@ -757,7 +1012,8 @@ function M.new()
     local dx, dy = direction(a, track, s)
     local teleporter = rawget(_G, 'spawn')
     if not (x and dx and teleporter and teleporter.safeTeleport) then return end
-    local ground, kind = a.groundHeight and a.groundHeight(x, y)
+    local ground, kind
+    if a.groundHeight then ground, kind = a.groundHeight(x, y) end
     if not (type(ground) == 'number' and ground == ground and math.abs(ground) < math.huge) then return end
     if kind and kind ~= 'terrain' then return end
     local ok = pcall(teleporter.safeTeleport, obj, vec3(x, y, ground + 1),
@@ -766,7 +1022,7 @@ function M.new()
     -- Launch once the reset has settled, alongside the first steer command, capped so a corner respawn is safe.
     local launchV = owned and math.min(M.RESPAWN_MAX_SPEED, math.max(0, tonumber(speed) or 0)) or 0
     kick = launchV > 1 and { x = dx * launchV, y = dy * launchV, speed = launchV } or nil
-    prev, planEnd, lastChain, lastRawIds, lastTail, lastSpeedCap, assisted, holding = nil, nil, nil, nil, nil, nil, true, false
+    prev, planEnd, lastChain, lastRawIds, lastTail, rlCommitted, rlCommittedEndS, rlForceStart, lastSpeedCap, assisted, holding = nil, nil, nil, nil, nil, nil, nil, false, nil, true, false
     driveTimer, speedTimer, respawnWait, grace, stuckT, flipT = 0, 0, M.RESPAWN_SETTLE_S, M.GRACE_S, 0, 0
     if owned then
       while cps[nextCp] and cpS[nextCp] <= s do
@@ -877,7 +1133,7 @@ function M.new()
       return true
     end
     if state ~= 'racing' or a.rebasing() then
-      if a.rebasing() then prev, planEnd, lastChain, lastRawIds, lastTail, lastSpeedCap = nil, nil, nil, nil, nil, nil end
+      if a.rebasing() then prev, planEnd, lastChain, lastRawIds, lastTail, rlCommitted, rlCommittedEndS, rlForceStart, lastSpeedCap = nil, nil, nil, nil, nil, nil, nil, false, nil end
       return true
     end
     local pos = obj:getPosition()
@@ -936,7 +1192,7 @@ function M.new()
     if respawnWait > 0 then
       respawnWait = math.max(0, respawnWait - stepReal)
       if respawnWait > 0 then return true end
-      command(obj, 'mapmgr.requestMap()')
+      command(obj, racingLine and RL_RELEASE_CMD or 'mapmgr.requestMap()')
       if kick then
         pcall(obj.applyClusterVelocityScaleAdd, obj, -1, 0, kick.x, kick.y, 0)
         command(obj, string.format(
@@ -989,9 +1245,11 @@ function M.new()
       speedTimer = 0
       steer(a, obj, s, pos, rivalSpeed, cap, playerPose and playerPose.speed or rivalSpeed)
       applySpeed(obj, cap)
+      applyAggression(obj, s, rivalSpeed)
     elseif speedTimer >= M.SPEED_INTERVAL_S then
       speedTimer = 0
       applySpeed(obj, cap)
+      applyAggression(obj, s, rivalSpeed)
     end
     return true
   end
@@ -1005,7 +1263,7 @@ function M.new()
     end
     local startTimer = math.max(0, M.DRIVE_INTERVAL_S - (driveOffset or 0))
     state, driveTimer, speedTimer, respawnWait, prev, grace = 'racing', startTimer, 0, 0, nil, M.GRACE_S
-    planEnd, lastChain, lastRawIds, lastTail, lastSpeedCap, prevFwdSpeed = nil, nil, nil, nil, nil, nil
+    planEnd, lastChain, lastRawIds, lastTail, rlCommitted, rlCommittedEndS, rlForceStart, lastSpeedCap, lastSentAgg, prevFwdSpeed = nil, nil, nil, nil, nil, nil, false, nil, nil, nil
     logging = M.DEBUG_LOG
     if logging and log then
       log('I', 'earthRally', string.format(
@@ -1022,8 +1280,13 @@ function M.new()
     value = tonumber(value)
     if not value or value ~= value then return false, 'Invalid aggression.' end
     aggression = math.max(M.AGGRESSION_MIN, math.min(M.AGGRESSION_MAX, value))
+    lastSentAgg = nil
     local obj = object()
-    if obj and state == 'racing' and not holding then command(obj, string.format('ai.setAggression(%.2f)', effectiveAggression())) end
+    if obj and state == 'racing' and not holding then
+      local target = rubberBand and effectiveAggression() or M.scheduledAggression(effectiveAggression(), M.curvatureAhead(track, lastS, lastSpeed))
+      lastSentAgg = target
+      command(obj, string.format('ai.setAggression(%.2f)', target))
+    end
     return true
   end
 
@@ -1077,14 +1340,32 @@ function M.new()
     if obj and state == 'racing' and not holding then
       if aiParams then
         command(obj, paramsSnippet())
+      elseif racingLine then
+        command(obj, 'if ai.setParameters then ai.setParameters({edgeDist=0, turnForceCoef=0, springForceIntegratorDispLim=0, awarenessForceCoef=0.25, lookAheadKv=0.6, staticFrictionCoefMult=0.95}) end')
       else
-        command(obj, 'if ai.setParameters then ai.setParameters({edgeDist=0, turnForceCoef=2, awarenessForceCoef=0.25, lookAheadKv=0.6, staticFrictionCoefMult=0.95}) end')
+        command(obj, 'if ai.setParameters then ai.setParameters({edgeDist=0, turnForceCoef=2, springForceIntegratorDispLim=0.1, awarenessForceCoef=0.25, lookAheadKv=0.6, staticFrictionCoefMult=0.95}) end')
       end
     end
     return true
   end
 
-  -- Live tuning for individual ai.setParameters keys and boostAccel.
+  -- Whether the online 450 m minimum-curvature racing-line solver is enabled.
+  function self.setRacingLine(value)
+    if type(value) ~= 'boolean' then return false, 'Invalid racing-line setting.' end
+    racingLine = value
+    planEnd, lastTail, rlCommitted, rlCommittedEndS, rlForceStart = nil, nil, nil, nil, true
+    local obj = object()
+    if obj and state == 'racing' and not holding then
+      if not racingLine then
+        local tf = aiParams and params.turnForceCoef or 2.0
+        command(obj, RL_RELEASE_CMD .. string.format('; if ai.setParameters then ai.setParameters({turnForceCoef=%.2f, springForceIntegratorDispLim=0.1}) end', tf))
+      end
+      driveTimer = M.DRIVE_INTERVAL_S
+    end
+    return true
+  end
+
+  -- Live tuning for individual ai.setParameters keys, boostAccel, and lineMargin.
   function self.setParam(name, value)
     local lim = PARAM_LIMITS[name]
     if not lim then return false, 'Unknown AI parameter.' end
@@ -1095,11 +1376,22 @@ function M.new()
       boostAccel = value
       return true
     end
+    if name == 'lineMargin' then
+      lineMargin = value
+      if racingLine then
+        planEnd, lastTail, rlCommitted, rlCommittedEndS, rlForceStart = nil, nil, nil, nil, true
+        if state == 'racing' and not holding then driveTimer = M.DRIVE_INTERVAL_S end
+      end
+      return true
+    end
     params[name] = value
     local reenabled = not aiParams
     if reenabled then aiParams = true end
     local obj = object()
     if obj and state == 'racing' and not holding then
+      if racingLine and name == 'turnForceCoef' then
+        return true
+      end
       if reenabled then
         command(obj, paramsSnippet())
       else
@@ -1130,7 +1422,7 @@ function M.new()
       self.setRacing(true)
       return true
     elseif name == 'rally' then
-      params.turnForceCoef, params.edgeDist, params.awarenessForceCoef, params.lookAheadKv, params.staticFrictionCoefMult = 3.5, 0.0, 0.25, 0.60, 1.05
+      params.turnForceCoef, params.edgeDist, params.awarenessForceCoef, params.lookAheadKv, params.staticFrictionCoefMult = 3.5, 0.0, 0.25, 0.60, 1.10
       boostAccel = 1.0
       self.setAiParams(true)
       self.setGripAssist(false)
@@ -1155,6 +1447,8 @@ function M.new()
       rubberBand = rubberBand,
       gripAssist = gripAssist,
       aiParams = aiParams,
+      racingLine = racingLine,
+      lineMargin = lineMargin,
       boostAccel = boostAccel,
       debugDraw = debugDraw,
       turnForceCoef = params.turnForceCoef,
@@ -1187,6 +1481,8 @@ function M.new()
     rubberBand = c.rubberBand
     gripAssist = c.gripAssist
     aiParams = c.aiParams
+    racingLine = c.racingLine
+    lineMargin = c.lineMargin
     boostAccel = c.boostAccel
     debugDraw = c.debugDraw
     params.turnForceCoef = c.turnForceCoef
@@ -1200,6 +1496,7 @@ function M.new()
   -- re-send the trimmed path on the next frame instead of waiting up to 1 s for the heartbeat.
   function self.onMapUpdate(vehId)
     if id and vehId == id and state == 'racing' and not holding and respawnWait <= 0 then
+      mapSwaps = mapSwaps + 1
       driveTimer = M.DRIVE_INTERVAL_S
     end
   end
@@ -1210,7 +1507,7 @@ function M.new()
     if vehId and id and vehId ~= id then return end
     if staleCooldown > 0 then return end
     staleCooldown = 0.5
-    planEnd, lastChain, lastRawIds, lastTail = nil, nil, nil, nil
+    planEnd, lastChain, lastRawIds, lastTail, rlCommitted, rlCommittedEndS, rlForceStart = nil, nil, nil, nil, nil, nil, true
     if state == 'racing' and not holding and respawnWait <= 0 then
       driveTimer = M.DRIVE_INTERVAL_S
     end
@@ -1219,7 +1516,11 @@ function M.new()
   -- The graph was replaced by a rebase or a streamed navgraph reload. On rebase, always replan;
   -- on streamed graph updates, only replan if the current path's tail node was actually removed
   -- (otherwise let the vehicle-Lua heartbeat re-bind the existing chain without mid-corner restarts).
-  function self.rebased() prev, planEnd, lastChain, lastRawIds, lastTail, lastSpeedCap = nil, nil, nil, nil, nil, nil end
+  function self.rebased()
+    prev, planEnd, lastChain, lastRawIds, lastTail, rlCommitted, rlCommittedEndS, rlForceStart, lastSpeedCap = nil, nil, nil, nil, nil, nil, nil, true, nil
+    local obj = object()
+    if obj and racingLine then command(obj, RL_RELEASE_CMD) end
+  end
   function self.graphChanged()
     local mp = rawget(_G, 'map')
     local nodes = mp and mp.getMap and mp.getMap().nodes
@@ -1235,7 +1536,9 @@ function M.new()
       if owned then
         if obj.delete then pcall(obj.delete, obj) end
       else
-        command(obj, "ai.setMode('disabled'); if ai.setVehicleDebugMode then ai.setVehicleDebugMode({debugMode='off'}) end")
+        command(obj,
+          "ai.setMode('disabled'); if ai.setVehicleDebugMode then ai.setVehicleDebugMode({debugMode='off'}) end; "
+            .. RL_RESTORE_CMD)
       end
     end
     reset()
@@ -1247,7 +1550,8 @@ function M.new()
     return { id = id, state = state, checkpoints = done, splits = splits, finishTime = finishTime, gap = gap,
       s = lastS, label = label, className = className, pi = pi,
       holding = holding, assisted = assisted, aggression = aggression, avoidCars = avoidCars, racing = racing,
-      rubberBand = rubberBand, gripAssist = gripAssist, aiParams = aiParams, speedCap = lastSpeedCap,
+      rubberBand = rubberBand, gripAssist = gripAssist, aiParams = aiParams, racingLine = racingLine,
+      lineMargin = lineMargin, speedCap = lastSpeedCap,
       boostAccel = boostAccel, debugDraw = debugDraw, owned = owned,
       turnForceCoef = params.turnForceCoef, edgeDist = params.edgeDist,
       awarenessForceCoef = params.awarenessForceCoef, lookAheadKv = params.lookAheadKv,

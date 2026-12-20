@@ -28,6 +28,9 @@ function M.new()
       offRoadS = 0,
       replans = 0,
       getPathHits = 0,
+      rlAppends = 0,
+      rlRestarts = 0,
+      mapSwaps = 0,
       speedSum = 0,
       speedTime = 0,
       maxSpeed = 0,
@@ -50,6 +53,11 @@ function M.new()
     end
     if dt > 0 and roadDist and roadDist > OFF_ROAD_M then
       active.offRoadS = active.offRoadS + dt
+    end
+    if diag then
+      if diag.rlAppends then active.rlAppends = diag.rlAppends end
+      if diag.rlRestarts then active.rlRestarts = diag.rlRestarts end
+      if diag.mapSwaps then active.mapSwaps = diag.mapSwaps end
     end
     if diag and diag.replanSeq and diag.replanSeq ~= active.lastReplanSeq then
       active.lastReplanSeq = diag.replanSeq
@@ -89,6 +97,9 @@ function M.new()
       crashes = active.crashes,
       offRoadS = round(active.offRoadS, 2),
       replans = active.replans,
+      rlAppends = active.rlAppends,
+      rlRestarts = active.rlRestarts,
+      mapSwaps = active.mapSwaps,
       getPathRate = round(getPathRate, 3),
       splits = splits,
       config = active.config,
