@@ -420,7 +420,7 @@ function M.status()
     scoreWarning = scoreWarning, race = M.raceStatus(), watchMode = watchMode,
     rivalCount = rivalCount, opponentMode = opponentMode, raceClass = raceClass, racePlayerPI = racePlayerPI,
     aggression = rs.aggression, avoidCars = rs.avoidCars, racing = rs.racing, rubberBand = rs.rubberBand,
-    aiParams = rs.aiParams, pedalAssist = rs.pedalAssist, racingLine = rs.racingLine,
+    aiParams = rs.aiParams, pedalAssist = rs.pedalAssist, customDriver = rs.customDriver, racingLine = rs.racingLine,
     ai = rival.aiConfig(), aiTest = aitest.summary() }
 end
 
@@ -430,6 +430,7 @@ function M.setRacing(value) return applyToRivals(function(r) return r.setRacing(
 function M.setRubberBand(value) return applyToRivals(function(r) return r.setRubberBand(value) end) end
 function M.setAiParams(value) return applyToRivals(function(r) return r.setAiParams(value) end) end
 function M.setPedalAssist(value) return applyToRivals(function(r) return r.setPedalAssist(value) end) end
+function M.setCustomDriver(value) return applyToRivals(function(r) return r.setCustomDriver(value) end) end
 function M.setRacingLine(value) return applyToRivals(function(r) return r.setRacingLine(value) end) end
 function M.setParam(name, value) return applyToRivals(function(r) return r.setParam(name, value) end) end
 function M.setDebugDraw(mode) return applyToRivals(function(r) return r.setDebugDraw(mode) end) end
@@ -603,6 +604,11 @@ function M.onUpdate(dtReal, dtSim)
   if dtSim == 0 then return end
   if a.rebasing() then
     previous = nil
+    if raceMode or watchMode then
+      for _, r in ipairs(rivals) do
+        if r.onRebasing then r.onRebasing() end
+      end
+    end
     if state == 'running' then elapsed = elapsed + dtSim end
     return
   end
@@ -666,7 +672,7 @@ function M.onUpdate(dtReal, dtSim)
       end
       for _, r in ipairs(rivals) do
         local rs = r.status()
-        if rs.state == 'racing' and rs.geo then
+        if (rs.state == 'racing' or rs.state == 'finished') and rs.geo then
           nearby[#nearby + 1] = { id = rs.id, lat = rs.geo.lat, lon = rs.geo.lon }
         end
       end

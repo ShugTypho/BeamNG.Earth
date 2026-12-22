@@ -153,6 +153,13 @@ snapshot.pedalAssist = false
 intervalCallback()
 scope.togglePedalAssist()
 assert.ok(calls.some(code => code.includes('e.setPedalAssist(true)')))
+assert.match(factory().template, /toggleCustomDriver\(\)/)
+scope.toggleCustomDriver()
+assert.ok(calls.some(code => code.includes('e.setCustomDriver(true)')))
+snapshot.customDriver = true
+intervalCallback()
+scope.toggleCustomDriver()
+assert.ok(calls.some(code => code.includes('e.setCustomDriver(false)')))
 snapshot.ai.lineMargin = 0.55
 intervalCallback()
 scope.stepParam('lineMargin', 0.1)

@@ -7,7 +7,7 @@
 -- long-wavelength (fast-corner) modes, so 200 sweeps left sweepers glued to the centerline.
 local M = {}
 
-M.STEP_M = 10.0
+M.STEP_M = 8.0
 M.MAX_STATIONS = 100
 M.DEFAULT_CAR_WIDTH = 2.0
 M.DEFAULT_MARGIN = 0.25
@@ -16,6 +16,12 @@ M.MARGIN_MAX = 1.50
 M.ITERATIONS = 40      -- max active-set passes (typically converges in 3-8)
 M.POLISH_SWEEPS = 20   -- projected Gauss-Seidel sweeps after the exact solve (KKT clean-up)
 M.RIDGE = 1e-4         -- tiny Tikhonov term: fixes the heading null-space of a free far end
+M.SHORTEST_PATH_W = 0.12 -- shortest-path blend weight for hairpin minimum-time candidate
+M.LATE_APEX_M = 6.0      -- late-apex forward shift (m) tested by the QSS lap-time selector
+M.QSS_LAT = 11.0         -- quasi-steady-state lateral grip (m/s^2)
+M.QSS_BRK = 10.5         -- braking deceleration (m/s^2)
+M.QSS_ACC = 5.5          -- exit acceleration (m/s^2)
+M.QSS_TOP = 55.0         -- top speed cap (m/s)
 M.JUNCTION_SCALE = 0.5
 M.JUNCTION_DIST_M = 12.0
 
@@ -178,9 +184,9 @@ local function resample(pts, cum, total, stepM, maxStations)
 end
 
 -- Normal equations A*alpha = b (A symmetric pentadiagonal: diag d0, 1st/2nd super-diagonals d1/d2) of
--- min sum_{j=2..n-1} r_j^2 + ridge*|alpha|^2, r_j = h^2*k0_j + alpha_{j-1} + c_j*alpha_j + alpha_{j+1},
--- the h^2-scaled linearized curvature of the offset path. alpha_n only enters r_{n-1}: free far end.
-local function assemble(k0, c, h2, n, ridge)
+-- min sum_{j=2..n-1} r_j^2 + ridge*|alpha|^2 + spW * shortestPath(alpha),
+-- r_j = h^2*k0_j + alpha_{j-1} + c_j*alpha_j + alpha_{j+1}. alpha_n only enters r_{n-1}: free far end.
+local function assemble(k0, c, h2, n, ridge, spW)
   local d0, d1, d2, b = {}, {}, {}, {}
   for i = 1, n do d0[i], d1[i], d2[i], b[i] = ridge, 0, 0, 0 end
   for j = 2, n - 1 do
@@ -196,7 +202,95 @@ local function assemble(k0, c, h2, n, ridge)
     b[j] = b[j] - cj * kj
     b[j + 1] = b[j + 1] - kj
   end
+  if spW and spW > 0 then
+    -- Shortest-path regularizer: hugs inside of tight/long hairpins where pure min-curvature swings wide.
+    for j = 1, n - 1 do
+      d0[j] = d0[j] + spW
+      d0[j + 1] = d0[j + 1] + spW
+      d1[j] = d1[j] - spW
+    end
+    for j = 2, n - 1 do
+      b[j] = b[j] + spW * h2 * k0[j]
+    end
+  end
   return d0, d1, d2, b
+end
+
+-- Forward-backward friction-circle travel-time estimator (seconds) for candidate offset vector `alpha`.
+-- Matches BeamNG's ForwBack speed planner: v_max = sqrt(lat / |k|), friction-circle accel & braking.
+function M.qssTime(st, nx, ny, alpha, entrySpeed, prof)
+  local n = #st
+  if n < 3 then return math.huge end
+  local lat = (prof and prof.lat) or M.QSS_LAT
+  local brk = (prof and prof.brk) or M.QSS_BRK
+  local acc = (prof and prof.acc) or M.QSS_ACC
+  local top = (prof and prof.top) or M.QSS_TOP
+  local top2 = top * top
+
+  local px, py, ds, kap, v2 = {}, {}, {}, {}, {}
+  for i = 1, n do
+    local a = alpha[i] or 0
+    px[i] = st[i].x + a * nx[i]
+    py[i] = st[i].y + a * ny[i]
+  end
+  for i = 1, n - 1 do
+    local dx, dy = px[i + 1] - px[i], py[i + 1] - py[i]
+    ds[i] = math.sqrt(dx * dx + dy * dy)
+  end
+  kap[1], kap[n] = 0, 0
+  v2[1], v2[n] = top2, top2
+  for i = 2, n - 1 do
+    local ax, ay = px[i] - px[i - 1], py[i] - py[i - 1]
+    local bx, by = px[i + 1] - px[i], py[i + 1] - py[i]
+    local cx, cy = px[i + 1] - px[i - 1], py[i + 1] - py[i - 1]
+    local den = math.sqrt((ax * ax + ay * ay) * (bx * bx + by * by) * (cx * cx + cy * cy))
+    local k = den > 1e-9 and math.abs(2.0 * (ax * by - ay * bx) / den) or 0
+    kap[i] = k
+    v2[i] = k > 1e-6 and math.min(top2, lat / k) or top2
+  end
+  if entrySpeed and entrySpeed > 1 then
+    v2[1] = math.min(v2[1], entrySpeed * entrySpeed)
+  end
+  local function gripLeft(i, w2)
+    local u = w2 * kap[i] / lat
+    return math.sqrt(math.max(0, 1 - u * u))
+  end
+  for i = 1, n - 1 do
+    local a = acc * math.max(0, 1 - v2[i] / top2) * gripLeft(i, v2[i])
+    v2[i + 1] = math.min(v2[i + 1], v2[i] + 2 * ds[i] * a)
+  end
+  for i = n - 1, 1, -1 do
+    local b = brk * gripLeft(i + 1, v2[i + 1])
+    v2[i] = math.min(v2[i], v2[i + 1] + 2 * ds[i] * b)
+  end
+  for i = 1, n - 1 do
+    local a = acc * math.max(0, 1 - v2[i] / top2) * gripLeft(i, v2[i])
+    v2[i + 1] = math.min(v2[i + 1], v2[i] + 2 * ds[i] * a)
+  end
+  local t = 0
+  for i = 1, n - 1 do
+    local vAvg = 0.5 * (math.sqrt(v2[i]) + math.sqrt(v2[i + 1]))
+    t = t + ds[i] / math.max(0.5, vAvg)
+  end
+  return t
+end
+
+-- Shift lateral offset profile forward by `shiftM` (late apex) while preserving C1 pinned start stations.
+local function shiftAlpha(alpha, h, shiftM, lo, hi, firstFree)
+  local n = #alpha
+  local out = {}
+  for i = 1, firstFree - 1 do out[i] = alpha[i] end
+  local sh = shiftM / h
+  for i = firstFree, n do
+    local ease = math.min(1, (i - firstFree + 1) / 3)
+    local idx = clamp(i - sh * ease, 1, n)
+    local ia = math.floor(idx)
+    local ib = math.min(n, ia + 1)
+    local frac = idx - ia
+    local v = alpha[ia] + frac * (alpha[ib] - alpha[ia])
+    out[i] = clamp(v, lo[i], hi[i])
+  end
+  return out
 end
 
 local function bandMul(d0, d1, d2, x, i, n)
@@ -434,10 +528,50 @@ function M.solve(rawIds, nodes, carPos, opts)
 
   -- Exact box-constrained minimum-curvature solve of
   -- min sum (k0[j] + k0[j]^2 * alpha[j] + (alpha[j-1] - 2*alpha[j] + alpha[j+1]) / h^2)^2, far end free.
-  local d0, d1, d2, bvec = assemble(k0, c, h2, n, opts.ridge or M.RIDGE)
-  if not solveBoxQP(d0, d1, d2, bvec, loBound, hiBound, alpha, firstFree, n, iterations,
-      opts.polishSweeps or M.POLISH_SWEEPS) then
-    return nil
+  -- When opts.centerlineOnly is true, skip lateral shifting (keeps smooth C2 centerline for Custom AI A/B).
+  if not opts.centerlineOnly then
+    local ridge = opts.ridge or M.RIDGE
+    local polish = opts.polishSweeps or M.POLISH_SWEEPS
+    local initPin = {}
+    for i = 1, n do initPin[i] = alpha[i] end
+
+    local d0, d1, d2, bvec = assemble(k0, c, h2, n, ridge, 0)
+    if not solveBoxQP(d0, d1, d2, bvec, loBound, hiBound, alpha, firstFree, n, iterations, polish) then
+      return nil
+    end
+
+    -- Minimum-time selector: compare pure min-curvature against shortest-path blend (huge win on tight
+    -- hairpins where min-curvature swings wide) and late-apex forward shifts via QSS friction-circle time.
+    -- Require a 0.05 s margin to switch away from min-curvature so sweepers never jump between replans.
+    if opts.minTime ~= false and n >= 6 then
+      local entryV = opts.entrySpeed
+      local prof = opts.qssProfile
+      local bestAlpha = alpha
+      local bestT = M.qssTime(st, nx, ny, alpha, entryV, prof)
+      local switchMargin = 0.05
+      local mcLate = shiftAlpha(alpha, h, M.LATE_APEX_M, loBound, hiBound, firstFree)
+      local tLate = M.qssTime(st, nx, ny, mcLate, entryV, prof)
+      if tLate < bestT - switchMargin then
+        bestT, bestAlpha = tLate, mcLate
+      end
+      local alphaSP = {}
+      for i = 1, n do alphaSP[i] = initPin[i] end
+      local s0, s1, s2, sb = assemble(k0, c, h2, n, ridge, M.SHORTEST_PATH_W)
+      if solveBoxQP(s0, s1, s2, sb, loBound, hiBound, alphaSP, firstFree, n, iterations, polish) then
+        local tSP = M.qssTime(st, nx, ny, alphaSP, entryV, prof)
+        if tSP < bestT - switchMargin then
+          bestT, bestAlpha = tSP, alphaSP
+        end
+        local spLate = shiftAlpha(alphaSP, h, M.LATE_APEX_M, loBound, hiBound, firstFree)
+        local tSPLate = M.qssTime(st, nx, ny, spLate, entryV, prof)
+        if tSPLate < bestT - switchMargin then
+          bestT, bestAlpha = tSPLate, spLate
+        end
+      end
+      alpha = bestAlpha
+    end
+  else
+    for i = 1, n do alpha[i] = 0 end
   end
 
   local out = {}
@@ -445,15 +579,30 @@ function M.solve(rawIds, nodes, carPos, opts)
   local halfCar = 0.5 * carWidth
   for i = 1, n do
     local a = alpha[i]
-    local trueOff = math.abs(a + baseOffArr[i])
+    local signedOff = a + baseOffArr[i] -- rightward offset from raw OSM centerline
+    local trueOff = math.abs(signedOff)
     if trueOff > maxOff then maxOff = trueOff end
     local x = st[i].x + a * nx[i]
     local y = st[i].y + a * ny[i]
     local z = groundZ and groundZ(x, y, st[i].z) or st[i].z
-    -- Remaining symmetric road margin around the shifted point: locks raceplanAhead (0.8*W) onto the apex
-    -- while staying strictly inside physical asphalt for planAhead (0.5*W) too.
+    -- Remaining symmetric road margin around the shifted point (for stock mapData) + asymmetric rL/rR
+    -- (for Custom AI obstacle avoidance so apexing never hides the open asphalt on the outside).
     local rem = math.min(st[i].r, math.max(halfCar, st[i].r - trueOff))
-    out[i] = { x = x, y = y, z = z, r = rem, alpha = a, s = st[i].s }
+    local rL = math.max(0, st[i].r + signedOff)
+    local rR = math.max(0, st[i].r - signedOff)
+    out[i] = { x = x, y = y, z = z, r = rem, rL = rL, rR = rR, alpha = a, s = st[i].s, k = 0 }
+  end
+  -- Compute exact signed Menger curvature (positive = right turn) on the solved output points.
+  for i = 2, n - 1 do
+    local ax, ay = out[i].x - out[i - 1].x, out[i].y - out[i - 1].y
+    local bx, by = out[i + 1].x - out[i].x, out[i + 1].y - out[i].y
+    local cx, cy = out[i + 1].x - out[i - 1].x, out[i + 1].y - out[i - 1].y
+    local den = math.sqrt((ax * ax + ay * ay) * (bx * bx + by * by) * (cx * cx + cy * cy))
+    out[i].k = den > 1e-6 and (-2.0 * (ax * by - ay * bx) / den) or 0
+  end
+  if n >= 3 then
+    out[1].k = out[2].k
+    out[n].k = out[n - 1].k
   end
 
   return { points = out, totalLen = st[n].s, maxOffset = maxOff, stepM = h }
