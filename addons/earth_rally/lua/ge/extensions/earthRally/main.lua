@@ -420,7 +420,7 @@ function M.status()
     scoreWarning = scoreWarning, race = M.raceStatus(), watchMode = watchMode,
     rivalCount = rivalCount, opponentMode = opponentMode, raceClass = raceClass, racePlayerPI = racePlayerPI,
     aggression = rs.aggression, avoidCars = rs.avoidCars, racing = rs.racing, rubberBand = rs.rubberBand,
-    aiParams = rs.aiParams, racingLine = rs.racingLine,
+    aiParams = rs.aiParams, pedalAssist = rs.pedalAssist, racingLine = rs.racingLine,
     ai = rival.aiConfig(), aiTest = aitest.summary() }
 end
 
@@ -429,6 +429,7 @@ function M.setAvoidCars(value) return applyToRivals(function(r) return r.setAvoi
 function M.setRacing(value) return applyToRivals(function(r) return r.setRacing(value) end) end
 function M.setRubberBand(value) return applyToRivals(function(r) return r.setRubberBand(value) end) end
 function M.setAiParams(value) return applyToRivals(function(r) return r.setAiParams(value) end) end
+function M.setPedalAssist(value) return applyToRivals(function(r) return r.setPedalAssist(value) end) end
 function M.setRacingLine(value) return applyToRivals(function(r) return r.setRacingLine(value) end) end
 function M.setParam(name, value) return applyToRivals(function(r) return r.setParam(name, value) end) end
 function M.setDebugDraw(mode) return applyToRivals(function(r) return r.setDebugDraw(mode) end) end
@@ -622,6 +623,9 @@ function M.onUpdate(dtReal, dtSim)
       end
     end
     countdown = math.max(0, countdown - dtSim)
+    if raceMode and countdown > 0 and countdown <= 1.0 then
+      for _, r in ipairs(rivals) do r.revForLaunch() end
+    end
     if countdown == 0 then
       local p = a.pose()
       if not p or p.camera then cancel('Stage cancelled: vehicle position unavailable.') return end
@@ -654,8 +658,21 @@ function M.onUpdate(dtReal, dtSim)
   local beforeTime = elapsed
   elapsed = elapsed + dtSim
   if raceMode or watchMode then
+    local nearby = nil
+    if raceMode then
+      nearby = {}
+      if p and p.lat and p.lon then
+        nearby[#nearby + 1] = { id = runVehicle, lat = p.lat, lon = p.lon }
+      end
+      for _, r in ipairs(rivals) do
+        local rs = r.status()
+        if rs.state == 'racing' and rs.geo then
+          nearby[#nearby + 1] = { id = rs.id, lat = rs.geo.lat, lon = rs.geo.lon }
+        end
+      end
+    end
     for _, r in ipairs(rivals) do
-      local okR, whyR = r.update(a, dtReal, dtSim, p, beforeTime)
+      local okR, whyR = r.update(a, dtReal, dtSim, p, beforeTime, nearby)
       if not okR then rivalNote = whyR end
     end
     if watchMode then

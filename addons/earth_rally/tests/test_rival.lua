@@ -26,6 +26,15 @@ T.check(math.abs(rival.paceSpeed(360, 30) - 25.5) < 1e-6, 'speed cap matches 85%
 T.check(rival.paceSpeed(380, 0) == rival.PACE_MIN_SPEED, 'speed cap respects minimum rolling speed')
 T.check(rival.tailSpeed(track, 500) == rival.TAIL_SPEED_MAX, 'straight tail uses max exit speed')
 T.check(rival.tailSpeed(track, .01 * M_PER_DEG) < 20, 'sharp 90-degree corner tail clamps exit speed')
+T.check(rival.SPEED_PROFILE == 'ForwBack', 'default speed profile mode is ForwBack')
+T.check(rival.PEDAL_ASSIST == true, 'pedal assist defaults to on')
+T.check(math.abs(rival.dynamicAwareness(0.25, 30, nil) - 0.25) < 1e-6, 'dynamicAwareness keeps base below 40 m/s')
+T.check(math.abs(rival.dynamicAwareness(0.25, 80, nil) - 0.0625) < 1e-6, 'dynamicAwareness scales by (40/v)^2 above 40 m/s')
+T.check(math.abs(rival.dynamicAwareness(0.25, 120, nil) - 0.05) < 1e-6, 'dynamicAwareness clamps straight scaling to 0.05 floor')
+T.check(math.abs(rival.dynamicAwareness(0.25, 60, 'side') - 0.35) < 1e-6, 'dynamicAwareness raises to 0.35 when side-by-side')
+T.check(math.abs(rival.dynamicAwareness(0.50, 60, 'side') - 0.50) < 1e-6, 'dynamicAwareness preserves higher base when side-by-side')
+T.check(math.abs(rival.dynamicAwareness(0.25, 60, 'inside') - 0.60) < 1e-6, 'dynamicAwareness raises to 0.60 when other car is on inside of bend')
+T.check(math.abs(rival.dynamicAwareness(0.75, 60, 'inside') - 0.75) < 1e-6, 'dynamicAwareness preserves higher base on inside of bend')
 
 local sample = { stages = { {
   name = 'Race', start = { lat = 0, lon = 0 },
@@ -128,8 +137,9 @@ T.check(commands[#commands]:find('wpSpeeds={[wp[#wp]]=65.0}', 1, true) and comma
 T.check(commands[#commands]:find("routeSpeedMode='limit', routeSpeed=200.00", 1, true),
   'unrestricted pace uses explicit limit mode with high ceiling')
 T.check(commands[#commands]:find('turnForceCoef=3.50', 1, true)
-  and commands[#commands]:find('staticFrictionCoefMult=1.05', 1, true),
-  'racing-line AI skill params are active by default')
+  and commands[#commands]:find('staticFrictionCoefMult=1.10', 1, true)
+  and commands[#commands]:find("setSpeedProfileMode('ForwBack')", 1, true),
+  'racing-line AI skill params and ForwBack speed profile are active by default')
 T.check(commands[#commands]:find('elseif true or', 1, true), 'initial steer forces path start')
 T.check(rival.CHAIN_COUNT == 16 and queries == 16 and math.abs(map.nodes.N16.pos.y - (100 + 16 * rival.CHAIN_STEP_M)) < 2,
   'the chain spans the route ahead')
@@ -252,10 +262,19 @@ rally.setRubberBand(false)
 T.check(rally.status().gripAssist == nil and rally.setGripAssist == nil, 'gripAssist is removed')
 T.check(rally.status().aiParams == true, 'aiParams defaults to on')
 T.check(rally.setAiParams(false) and rally.status().aiParams == false, 'aiParams is toggleable')
-T.check(commands[#commands]:find('turnForceCoef=2', 1, true) and commands[#commands]:find('staticFrictionCoefMult=0.95', 1, true),
-  'disabling aiParams restores stock BeamNG defaults')
-T.check(rally.setAiParams(true) and commands[#commands]:find('turnForceCoef=3.50', 1, true), 'aiParams applies to the running rival')
+T.check(commands[#commands]:find('turnForceCoef=2', 1, true)
+  and commands[#commands]:find('staticFrictionCoefMult=0.95', 1, true)
+  and commands[#commands]:find('setSpeedProfileMode(nil)', 1, true),
+  'disabling aiParams restores stock BeamNG defaults and clears speed profile mode')
+T.check(rally.setAiParams(true) and commands[#commands]:find('turnForceCoef=3.50', 1, true)
+  and commands[#commands]:find("setSpeedProfileMode('ForwBack')", 1, true), 'aiParams applies to the running rival')
 T.check(not rally.setAiParams('yes'), 'invalid aiParams is rejected')
+T.check(rally.status().pedalAssist == true, 'pedalAssist defaults to on')
+T.check(rally.setPedalAssist(false) and rally.status().pedalAssist == false
+  and commands[#commands]:find("extensions.unload('earthRallyAssist')", 1, true), 'pedalAssist unloads when toggled off')
+T.check(rally.setPedalAssist(true) and rally.status().pedalAssist == true
+  and commands[#commands]:find("extensions.load('earthRallyAssist')", 1, true), 'pedalAssist loads when toggled on')
+T.check(not rally.setPedalAssist('yes'), 'invalid pedalAssist is rejected')
 
 pos.lat = .0095
 rally.onUpdate(1, 1)
@@ -322,14 +341,20 @@ T.check(not watchRival.setParam('invalidKey', 1.0), 'setParam rejects unknown ke
 T.check(watchRival.setDebugDraw('trajectory'), 'setDebugDraw accepts trajectory')
 T.check(not watchRival.setDebugDraw('bogus'), 'setDebugDraw rejects bogus mode')
 T.check(watchRival.applyPreset('stock'), 'applyPreset stock succeeds')
-T.check(watchRival.aiConfig().boostAccel == nil and watchRival.aiConfig().aiParams == false, 'stock preset clears aiParams')
+T.check(watchRival.aiConfig().boostAccel == nil and watchRival.aiConfig().aiParams == false and watchRival.aiConfig().pedalAssist == false,
+  'stock preset clears aiParams and pedalAssist')
 T.check(watchRival.applyPreset('rally'), 'applyPreset rally succeeds')
-T.check(watchRival.aiConfig().turnForceCoef == 3.5 and watchRival.aiConfig().aiParams == true, 'rally preset sets rally defaults')
+T.check(watchRival.aiConfig().turnForceCoef == 3.5 and watchRival.aiConfig().aiParams == true and watchRival.aiConfig().pedalAssist == true,
+  'rally preset sets rally defaults and enables pedalAssist')
 T.check(not watchRival.applyPreset('grip'), 'removed grip preset is rejected')
 T.check(watchRival.go(), 'watch rival go succeeds without unfreezing')
 watchRival.despawn()
 T.check(not playerDeleted, 'watch rival despawn NEVER deletes the player vehicle')
-T.check(watchCmds[#watchCmds] and watchCmds[#watchCmds]:find("ai.setMode%('disabled'%)"), 'watch rival despawn disables AI on player vehicle')
+T.check(watchCmds[#watchCmds] and watchCmds[#watchCmds]:find("ai.setMode%('disabled'%)")
+  and watchCmds[#watchCmds]:find("setSpeedProfileMode%(nil%)")
+  and watchCmds[#watchCmds]:find("extensions%.unload%('earthRallyAssist'%)")
+  and watchCmds[#watchCmds]:find("input%.event%('throttle', 0, 1%)"),
+  'watch rival despawn disables AI, clears throttle, unloads pedal assist, and resets speed profile')
 
 -- Roster opponent picker: PI matching, drag/police exclusion, distinct models, mirror fallback.
 local roster = require('earthRally/roster')
@@ -375,8 +400,22 @@ T.check(#picked.specs == 2, 'roster picks requested number of opponents')
 T.check(picked.specs[1].model ~= picked.specs[2].model, 'roster picks distinct car models')
 T.check(picked.specs[1].config ~= 'drag' and picked.specs[2].config ~= 'drag', 'roster excludes drag configs')
 T.check(picked.specs[1].config ~= 'police' and picked.specs[2].config ~= 'police', 'roster excludes police configs')
-local mirror = roster.pick({ getID = function() return 77 end, JBeam = 'vivace', partConfig = 'vehicles/vivace/asphalt_SQ.pc' }, 3, 'mirror')
+local mirror = roster.pick({ getID = function() return 77 end, JBeam = 'vivace', partConfig = 'vehicles/vivace/asphalt_SQ.pc', color = '0.9 0.1 0.1 1' }, 3, 'mirror')
 T.check(#mirror.specs == 3 and mirror.specs[1].model == 'vivace' and mirror.specs[3].model == 'vivace', 'mirror mode clones player model')
+T.check(mirror.specs[1].paint and mirror.specs[2].paint and mirror.specs[3].paint, 'mirror mode assigns fallback metallic paints')
+-- Distinct paint picker: avoids colors within RGB distance 0.12 and falls back to HSV metallic when exhausted
+do
+  local used = { { 0.90, 0.10, 0.10 } }
+  local factoryPaints = {
+    NearRed = { baseColor = { 0.88, 0.12, 0.12, 1 } },
+    Blue = { baseColor = { 0.10, 0.25, 0.90, 1 } },
+  }
+  local pName, pTbl = roster.pickDistinctPaint(factoryPaints, used, 1)
+  T.check(pName == 'Blue' and pTbl == nil and #used == 2, 'distinct paint skips factory color too close to player color')
+  local pName2, pTbl2 = roster.pickDistinctPaint(factoryPaints, used, 2)
+  T.check(pName2 == nil and type(pTbl2) == 'table' and type(pTbl2.baseColor) == 'table' and #used == 3,
+    'distinct paint falls back to HSV-spaced metallic paint when factory colors are exhausted')
+end
 _G.core_vehicles, _G.gameplay_vehiclePerformance = prevCV, prevPerf
 
 -- Online 450 m racing-line solver: Out-In-Out profile, corridor clamping, and toggle.

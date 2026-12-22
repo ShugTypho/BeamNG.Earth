@@ -38,13 +38,13 @@
     },
     {
       "name": "A10",
-      "start": { "lat": 52.70134, "lon": 13.27333 },
+      "start": { "lat": 52.701397, "lon": 13.273437 },
       "checkpoints": [
-        { "name": "Checkpoint 1", "lat": 52.70579643200399, "lon": 13.169320353240636, "radius": 20 },
-        { "name": "Checkpoint 2", "lat": 52.70493687715004, "lon": 13.063868348686867, "radius": 20 },
-        { "name": "Checkpoint 3", "lat": 52.677823109904345, "lon": 13.007151392683141, "radius": 20 },
-        { "name": "Checkpoint 4", "lat": 52.61700687504191, "lon": 12.97641069957129, "radius": 20 },
-        { "name": "Finish", "lat": 52.5566, "lon": 12.96041, "radius": 20 }
+        { "name": "Checkpoint 1", "lat": 52.700194, "lon": 13.010629, "radius": 20 },
+        { "name": "Checkpoint 2", "lat": 52.327789, "lon": 12.828298, "radius": 20 },
+        { "name": "Checkpoint 3", "lat": 52.331996, "lon": 13.751653, "radius": 20 },
+        { "name": "Checkpoint 4", "lat": 52.615869, "lon": 13.534051, "radius": 20 },
+        { "name": "Finish", "lat": 52.700070, "lon": 13.275003, "radius": 20 }
       ]
     },
     {
@@ -75,6 +75,13 @@
       "start": { "lat": 34.25556, "lon": -118.19853 },
       "checkpoints": [
         { "name": "Finish", "lat": 34.26852, "lon": -118.1636, "radius": 20 }
+      ]
+    },
+    {
+      "name": "school",
+      "start": { "lat": 52.744798, "lon": 13.264221 },
+      "checkpoints": [
+        { "name": "Finish", "lat": 52.671493, "lon": 13.282165, "radius": 20 }
       ]
     }
   ]
