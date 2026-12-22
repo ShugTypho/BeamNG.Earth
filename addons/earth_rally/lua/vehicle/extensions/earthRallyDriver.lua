@@ -1,0 +1,543 @@
+-- Custom high-speed racing-line controller for BeamNG.Earth Rally.
+-- Replaces stock ai.lua when Custom AI is enabled: tracks raceline.lua's 3D trajectory directly
+-- using an augmented high-speed Stanley controller (Stanley + curvature feedforward + understeer
+-- gradient + yaw-rate & slip-angle damping) and a vehicle-side forward-backward friction-circle
+-- speed planner scaled by the car's real static friction coefficient.
+-- Sends commands with source = 'ai' so earthRallyAssist.lua (per-axle threshold braking & TC)
+-- composes cleanly on top with zero physics hacks.
+
+local M = {}
+
+local G = 9.81
+local GRIP_SAFETY = 0.90       -- reserve 10% of tyre grip for tracking error / camber / transients
+local MAX_STEER_RAD = 0.56     -- approximate front-wheel lock angle (rad, ~32 deg)
+local STEER_RATE_LIMIT = 4.5   -- normalized steer units / sec (prevents high-speed chatter)
+local K_CTE = 2.4              -- Stanley cross-track gain
+local V_SOFT = 6.0             -- Stanley low-speed softening (m/s)
+local K_US = 0.0012            -- understeer gradient compensation (rad / (m/s^2))
+local K_YAW = 0.14             -- yaw-rate damping gain (rad / (rad/s))
+local K_BETA = 0.30            -- excess body slip-angle countersteer gain (only past deadzone)
+local BETA_DEADZONE = math.rad(2.5) -- ignore small cornering slip <= 2.5 deg; catch oversteer early
+local LOOK_CURV_T = 0.18       -- curvature feedforward preview time (s)
+local LOOK_SPEED_T = 0.25      -- speed-profile braking preview time (s)
+local KP_THROTTLE = 0.45       -- throttle proportional gain (1 / (m/s))
+local KP_BRAKE = 0.32          -- brake proportional gain (1 / (m/s))
+local AVOID_DIST_MAX = 120.0   -- max path-s lookahead for car avoidance (m)
+local AVOID_LAT_MAX = 2.6      -- lateral overlap threshold for car avoidance (m)
+local AVOID_STOP_GAP = 7.5     -- bumper-to-bumper safety gap for stopped cars (m)
+local PATH_TTL_S = 8.0         -- expire stale paths if GE stops heartbeating/updating (s)
+local OBSTACLE_TTL_S = 1.5     -- expire stale GE obstacle snapshots (s)
+
+local active = false
+local savedGearboxMode = nil
+local wheelBase = 2.6
+local wheelBaseMeasured = false
+local lastSteer = 0.0
+local curIdx = 1
+local needFullSearch = true
+local currentABrk = 7.5
+local pathAge = 0.0
+local obstaclesAge = 0.0
+
+-- Active path: { {x, y, z, k, rL, rR, s, v}, ... }
+local path = nil
+local params = {
+  aggression = 1.0,
+  frictionMult = 1.05,
+  speedCap = 200.0,
+  avoidCars = true,
+  debugDraw = 'off',
+}
+-- Nearby vehicle positions in game frame: { {x, y, z, vx, vy}, ... }
+local obstacles = nil
+
+local function clamp(x, lo, hi)
+  if x < lo then return lo end
+  if x > hi then return hi end
+  return x
+end
+
+local function driveCar(steering, throttle, brake, pbrake)
+  if not (input and input.event) then return end
+  input.event('steering', steering, 'FILTER_AI', nil, nil, nil, 'ai')
+  input.event('throttle', throttle, 'FILTER_AI', nil, nil, nil, 'ai')
+  input.event('brake', brake, 'FILTER_AI', nil, nil, nil, 'ai')
+  input.event('parkingbrake', pbrake or 0, 'FILTER_AI', nil, nil, nil, 'ai')
+end
+
+local function measureWheelBase()
+  wheelBaseMeasured = true
+  if not (wheels and wheels.wheels and obj and obj.getNodePosition and obj.getDirectionVector) then
+    return
+  end
+  local dir = obj:getDirectionVector()
+  if not dir then return end
+  local minD, maxD = math.huge, -math.huge
+  for _, wd in pairs(wheels.wheels) do
+    if wd and wd.node1 ~= nil then
+      local p = obj:getNodePosition(wd.node1)
+      if p then
+        local d = p:dot(dir)
+        if d < minD then minD = d end
+        if d > maxD then maxD = d end
+      end
+    end
+  end
+  local span = maxD - minD
+  if span > 1.2 and span < 6.0 then
+    wheelBase = span
+  end
+end
+
+-- Compute forward-backward friction-circle target speeds along `path` using the car's live tire grip.
+local function rebuildSpeeds()
+  if not path or #path < 2 then return end
+  local n = #path
+  local mu = (obj and obj.getStaticFrictionCoef and obj:getStaticFrictionCoef()) or nil
+  if type(mu) ~= 'number' or mu ~= mu or mu <= 0 then
+    mu = 1.0
+  else
+    mu = clamp(mu, 0.08, 2.5)
+  end
+  local agg = clamp(params.aggression or 1.0, 0.3, 2.5)
+  local fric = clamp(params.frictionMult or 1.05, 0.5, 1.5)
+  local aLat = math.min(agg, fric * mu) * G * GRIP_SAFETY
+  local aBrk = aLat * 0.90
+  currentABrk = math.max(0.8, aBrk)
+  local aAcc = math.min(aLat * 0.65, 7.5)
+  local topV = math.max(5.0, math.min(params.speedCap or 200.0, 80.0))
+  local top2 = topV * topV
+
+  local v2 = {}
+  for i = 1, n do
+    local ak = math.abs(path[i].k or 0)
+    v2[i] = ak > 1e-5 and math.min(top2, aLat / ak) or top2
+  end
+
+  local function gripLeft(i, w2)
+    local u = w2 * math.abs(path[i].k or 0) / math.max(aLat, 1.0)
+    return math.sqrt(math.max(0.0, 1.0 - u * u))
+  end
+
+  -- Backward braking pass (far end keeps its corner-limited speed, never brakes to 0 on rolling windows).
+  for i = n - 1, 1, -1 do
+    local ds = math.max(0.1, path[i + 1].s - path[i].s)
+    local b = aBrk * gripLeft(i + 1, v2[i + 1])
+    v2[i] = math.min(v2[i], v2[i + 1] + 2.0 * ds * b)
+  end
+
+  -- Forward acceleration pass inside friction circle.
+  for i = 1, n - 1 do
+    local ds = math.max(0.1, path[i + 1].s - path[i].s)
+    local a = aAcc * math.max(0.05, 1.0 - v2[i] / top2) * gripLeft(i, v2[i])
+    v2[i + 1] = math.min(v2[i + 1], v2[i] + 2.0 * ds * a)
+  end
+
+  for i = 1, n do
+    path[i].v = math.sqrt(math.max(0.0, v2[i]))
+  end
+end
+
+-- Sample interpolated curvature and target speed at arc-length `targetS` along `path`.
+local function sampleAtS(startIdx, targetS)
+  local n = #path
+  local i = clamp(startIdx, 1, n - 1)
+  while i < n - 1 and path[i + 1].s < targetS do i = i + 1 end
+  while i > 1 and path[i].s > targetS do i = i - 1 end
+  local a, b = path[i], path[i + 1]
+  local span = b.s - a.s
+  local t = span > 1e-4 and clamp((targetS - a.s) / span, 0, 1) or 0
+  local k = a.k + t * (b.k - a.k)
+  local v = a.v + t * (b.v - a.v)
+  return k, v
+end
+
+-- Project any point (px, py) onto `path` near `hintIdx` (falls back to global search if far away).
+-- When `fx, fy` (unit heading) is given, penalizes opposite-heading segments so switchback return legs
+-- can never hijack projection and trigger a sudden U-turn.
+local function projectPoint(px, py, hintIdx, forceFull, fx, fy)
+  local n = #path
+  local bestI, bestT, bestD2, bestScore = clamp(hintIdx or 1, 1, n - 1), 0, math.huge, math.huge
+  local lo = math.max(1, bestI - 3)
+  local hi = math.min(n - 1, bestI + 16)
+
+  local function searchRange(iStart, iEnd)
+    for i = iStart, iEnd do
+      local a, b = path[i], path[i + 1]
+      local abx, aby = b.x - a.x, b.y - a.y
+      local l2 = abx * abx + aby * aby
+      local t = l2 > 1e-6 and clamp(((px - a.x) * abx + (py - a.y) * aby) / l2, 0, 1) or 0
+      local cx, cy = a.x + t * abx, a.y + t * aby
+      local dx, dy = px - cx, py - cy
+      local d2 = dx * dx + dy * dy
+      local score = d2
+      if fx and fy and l2 > 1e-6 then
+        local invL = 1.0 / math.sqrt(l2)
+        local dot = (abx * invL) * fx + (aby * invL) * fy
+        if dot < 0.2 then
+          score = score + 400.0 + (0.2 - dot) * 400.0
+        end
+      end
+      if score < bestScore then
+        bestScore, bestD2, bestI, bestT = score, d2, i, t
+      end
+    end
+  end
+
+  if forceFull then
+    searchRange(1, n - 1)
+  else
+    searchRange(lo, hi)
+    if bestD2 > 225 then -- > 15 m away: search full path
+      searchRange(1, n - 1)
+    end
+  end
+
+  local a, b = path[bestI], path[bestI + 1]
+  local cx = a.x + bestT * (b.x - a.x)
+  local cy = a.y + bestT * (b.y - a.y)
+  local abx, aby = b.x - a.x, b.y - a.y
+  local segLen = math.sqrt(abx * abx + aby * aby)
+  local tx, ty = segLen > 1e-6 and (abx / segLen) or 1, segLen > 1e-6 and (aby / segLen) or 0
+  local sAt = a.s + bestT * (b.s - a.s)
+  local rL = a.rL + bestT * (b.rL - a.rL)
+  local rR = a.rR + bestT * (b.rR - a.rR)
+  return cx, cy, tx, ty, sAt, rL, rR, bestI, bestD2
+end
+
+local function projectToPath(px, py, fx, fy)
+  local cx, cy, tx, ty, sAt, rL, rR, idx = projectPoint(px, py, curIdx, needFullSearch, fx, fy)
+  needFullSearch = false
+  curIdx = idx
+  return cx, cy, tx, ty, sAt, rL, rR
+end
+
+-- Path-Frenet obstacle check (works around corners, covers traffic + finished rivals via mapmgr.objects).
+-- Returns lateral shift (m, positive = right) and optional speed cap (m/s, down to 0 for parked cars).
+local function checkObstacles(carS, carLat, vFwd, rL, rR)
+  if not params.avoidCars then return 0.0, nil end
+  local selfId = obj and obj.getId and obj:getId() or nil
+  local list = nil
+  if mapmgr and type(mapmgr.objects) == 'table' then
+    list = {}
+    for oid, o in pairs(mapmgr.objects) do
+      if oid ~= selfId and o and o.pos then
+        local ov = o.vel
+        list[#list + 1] = {
+          x = o.pos.x,
+          y = o.pos.y,
+          vx = ov and ov.x or 0,
+          vy = ov and ov.y or 0,
+        }
+      end
+    end
+  end
+  if (not list or #list == 0) and obstacles and #obstacles > 0 then
+    list = obstacles
+  end
+  if not list or #list == 0 then return 0.0, nil end
+
+  local latShift = 0.0
+  local bestAlong = math.huge
+  local capV = nil
+  local halfCar = 1.05
+  local maxLeftShift = -math.max(0.0, (rL or 2.5) - halfCar)
+  local maxRightShift = math.max(0.0, (rR or 2.5) - halfCar)
+
+  for i = 1, #list do
+    local o = list[i]
+    local ocx, ocy, otx, oty, oS, _, _, _, oD2 = projectPoint(o.x, o.y, curIdx, false)
+    if oD2 < 100 then -- within 10 m of our path corridor
+      local along = oS - carS
+      if along > -4.0 and along < AVOID_DIST_MAX then
+        local onx, ony = oty, -otx
+        local oLat = (o.x - ocx) * onx + (o.y - ocy) * ony -- obstacle rightward offset from path
+        local rightRel = oLat - carLat
+        local oSpd = math.max(0.0, (o.vx or 0) * otx + (o.vy or 0) * oty)
+        local stopDist = math.max(0.0, vFwd * vFwd - oSpd * oSpd) / (2.0 * currentABrk * 0.75) + AVOID_STOP_GAP + 6.0
+        local checkDist = math.min(AVOID_DIST_MAX, math.max(20.0, stopDist))
+
+        if along < checkDist and math.abs(rightRel) < AVOID_LAT_MAX then
+          local distKey = math.abs(along)
+          if distKey < bestAlong then
+            bestAlong = distKey
+            local gap = AVOID_LAT_MAX - math.abs(rightRel)
+            -- Pick the open side with more asphalt room when possible; otherwise steer away from obstacle.
+            local wantRight = rightRel < 0
+            local shift = wantRight and (gap * 0.9) or (-gap * 0.9)
+            if wantRight and maxRightShift < 0.4 and maxLeftShift < -0.4 then
+              shift = -gap * 0.9
+            elseif (not wantRight) and maxLeftShift > -0.4 and maxRightShift > 0.4 then
+              shift = gap * 0.9
+            end
+            latShift = clamp(shift, maxLeftShift, maxRightShift)
+          end
+          -- Physics-based braking profile down to 0 m/s for parked cars when path ahead is blocked.
+          local cleared = math.abs(rightRel - latShift) >= 2.1
+          if along > 0.0 and (not cleared or along < AVOID_STOP_GAP + 2.0) then
+            local remDist = math.max(0.0, along - AVOID_STOP_GAP)
+            local safeV = math.sqrt(math.max(0.0, oSpd * oSpd + 2.0 * currentABrk * 0.75 * remDist))
+            if not capV or safeV < capV then capV = safeV end
+          end
+        end
+      end
+    end
+  end
+  return latShift, capV
+end
+
+local function drawDebug()
+  if params.debugDraw == 'off' or not path or #path < 2 then return end
+  local proxy = obj and obj.debugDrawProxy
+  if not (proxy and proxy.drawLine) then return end
+  local cGreen = color(40, 220, 80, 220)
+  local cYellow = color(245, 200, 40, 220)
+  local cRed = color(235, 50, 50, 220)
+  local startI = math.max(1, curIdx - 1)
+  local endI = math.min(#path - 1, curIdx + 35)
+  for i = startI, endI do
+    local a, b = path[i], path[i + 1]
+    local col = cGreen
+    if b.v < a.v - 0.8 then
+      col = cRed
+    elseif math.abs(a.k) > 0.012 then
+      col = cYellow
+    end
+    proxy:drawLine(vec3(a.x, a.y, a.z + 0.35), vec3(b.x, b.y, b.z + 0.35), col)
+  end
+end
+
+function M.updateGFX(dt)
+  if not active or not dt or dt <= 0 then return end
+  pathAge = pathAge + dt
+  obstaclesAge = obstaclesAge + dt
+  if obstacles and obstaclesAge > OBSTACLE_TTL_S then
+    obstacles = nil
+  end
+  if not path or #path < 2 or pathAge > PATH_TTL_S then
+    local vel = obj and obj.getVelocity and obj:getVelocity()
+    local spd = vel and math.sqrt(vel.x * vel.x + vel.y * vel.y) or 0
+    driveCar(0, 0, 0.6, spd < 2.0 and 1 or 0)
+    return
+  end
+  if not wheelBaseMeasured then measureWheelBase() end
+
+  local pos = obj.getFrontPosition and obj:getFrontPosition() or obj:getPosition()
+  local vel = obj:getVelocity()
+  local dir = obj:getDirectionVector()
+  local up = obj:getDirectionVectorUp()
+  if not (pos and vel and dir and up) then return end
+
+  -- Upside-down guard: release controls and let rival.lua's flip respawn handle recovery.
+  if up.z < 0.35 then
+    driveCar(0, 0, 0, 0)
+    return
+  end
+
+  local fLen = math.sqrt(dir.x * dir.x + dir.y * dir.y)
+  if fLen < 1e-4 then return end
+  local fx, fy = dir.x / fLen, dir.y / fLen
+  local rx, ry = fy, -fx -- rightward unit vector in XY
+
+  local vFwd = vel.x * fx + vel.y * fy
+  local vLat = vel.x * rx + vel.y * ry
+  local speed = math.max(0.0, vFwd)
+
+  local cx, cy, tx, ty, sAt, rL, rR = projectToPath(pos.x, pos.y, fx, fy)
+  -- Stop cleanly if the vehicle has reached the end of the active path without a fresh update.
+  if sAt >= path[#path].s - 1.0 then
+    driveCar(0, 0, 0.6, speed < 2.0 and 1 or 0)
+    drawDebug()
+    return
+  end
+  local nx, ny = ty, -tx -- path rightward unit normal
+
+  -- Car's current rightward offset from the path, and path-Frenet obstacle avoidance.
+  local carLat = (pos.x - cx) * nx + (pos.y - cy) * ny
+  local avoidShift, avoidCap = checkObstacles(sAt, carLat, speed, rL, rR)
+
+  -- Cross-track error (positive when target path + shift is to the RIGHT of front axle).
+  local eY = -carLat + avoidShift
+
+  -- Heading error (positive when path tangent points to the RIGHT of car heading).
+  local psiE = math.atan2(tx * rx + ty * ry, tx * fx + ty * fy)
+
+  -- Look ahead slightly for curvature feedforward (compensates actuator/tire lag).
+  local curvLead = clamp(speed * LOOK_CURV_T, 2.0, 10.0)
+  local kRef, _ = sampleAtS(curIdx, sAt + curvLead)
+
+  -- Rightward yaw rate (BeamNG obj:getYawAngularVelocity() is already positive for RIGHT/CW turns).
+  local yawRight = obj.getYawAngularVelocity and obj:getYawAngularVelocity() or 0.0
+  local yawPath = speed * kRef
+
+  -- Excess body slip angle: deadzoned at BETA_DEADZONE so normal cornering slip isn't fought.
+  local betaRight = speed > 5.0 and math.atan2(vLat, speed) or 0.0
+  local betaExcess = 0.0
+  if betaRight > BETA_DEADZONE then
+    betaExcess = betaRight - BETA_DEADZONE
+  elseif betaRight < -BETA_DEADZONE then
+    betaExcess = betaRight + BETA_DEADZONE
+  end
+
+  -- Augmented high-speed racing Stanley control law (radians, positive = steer RIGHT).
+  local delta = psiE
+    + math.atan2(K_CTE * eY, speed + V_SOFT)
+    + math.atan(wheelBase * kRef)
+    + K_US * speed * speed * kRef
+    + K_YAW * (yawPath - yawRight)
+    + K_BETA * betaExcess
+
+  local steerCmd = clamp(delta / MAX_STEER_RAD, -1.0, 1.0)
+  local maxStep = STEER_RATE_LIMIT * dt
+  steerCmd = clamp(steerCmd, lastSteer - maxStep, lastSteer + maxStep)
+  lastSteer = steerCmd
+
+  -- Longitudinal speed tracking with planned-deceleration feedforward + braking lookahead.
+  local spdLead = math.max(4.0, speed * LOOK_SPEED_T)
+  local _, vHere = sampleAtS(curIdx, sAt)
+  local _, vTarget = sampleAtS(curIdx, sAt + spdLead)
+  if avoidCap and avoidCap < vTarget then vTarget = avoidCap end
+  if params.speedCap and params.speedCap < vTarget then vTarget = params.speedCap end
+
+  -- Planned deceleration feedforward along the speed profile (scaled to ~14 m/s^2 full-pedal brake,
+  -- capped at 0.65 so it trail-brakes smoothly instead of slamming 100% brake on turn-in).
+  local aPlan = (vTarget * vTarget - vHere * vHere) / (2.0 * spdLead)
+  local brakeFF = aPlan < -1.0 and clamp(-aPlan / 14.0, 0.0, 0.65) or 0.0
+
+  local dv = vTarget - vFwd
+  local throttle, brake, pbrake = 0.0, 0.0, 0.0
+  if vTarget < 0.3 and vFwd < 0.5 then
+    brake, pbrake = 0.6, 1.0
+  elseif math.abs(psiE) > 1.25 and speed > 2.0 then
+    -- Severe heading error (spun sideways/backwards): cut throttle and stabilize instead of flooring into a bank.
+    brake = 0.45
+  elseif brakeFF > 0.05 and dv < 0.1 then
+    brake = clamp(brakeFF + math.max(0.0, -dv) * KP_BRAKE, 0.0, 1.0)
+  elseif dv >= -0.3 then
+    throttle = clamp(0.15 + dv * KP_THROTTLE, 0.0, 1.0)
+  else
+    brake = clamp(brakeFF * 0.5 + (-dv - 0.2) * KP_BRAKE, 0.0, 1.0)
+  end
+
+  driveCar(steerCmd, throttle, brake, pbrake)
+  drawDebug()
+end
+
+-- Receive packed flat array {x, y, z, k, rL, rR, ...} (6 floats per station) from GE rival.lua.
+function M.setPath(flat)
+  if type(flat) ~= 'table' or #flat < 12 then return end
+  local pts = {}
+  local cumS = 0.0
+  local count = 0
+  for i = 1, #flat - 5, 6 do
+    local x, y, z, k, rL, rR = flat[i], flat[i + 1], flat[i + 2], flat[i + 3], flat[i + 4], flat[i + 5]
+    count = count + 1
+    if count > 1 then
+      local prev = pts[count - 1]
+      cumS = cumS + math.sqrt((x - prev.x) ^ 2 + (y - prev.y) ^ 2)
+    end
+    pts[count] = { x = x, y = y, z = z, k = k or 0, rL = rL or 3.5, rR = rR or 3.5, s = cumS, v = 30.0 }
+  end
+  if count < 2 then return end
+  path = pts
+  curIdx = 1
+  needFullSearch = true
+  pathAge = 0.0
+  rebuildSpeeds()
+end
+
+function M.setParams(p)
+  if type(p) ~= 'table' then return end
+  local needRebuild = false
+  if type(p.aggression) == 'number' and math.abs(p.aggression - params.aggression) >= 0.01 then
+    params.aggression = p.aggression
+    needRebuild = true
+  end
+  if type(p.frictionMult) == 'number' and math.abs(p.frictionMult - params.frictionMult) >= 0.01 then
+    params.frictionMult = p.frictionMult
+    needRebuild = true
+  end
+  if type(p.speedCap) == 'number' and math.abs(p.speedCap - params.speedCap) >= 0.5 then
+    params.speedCap = p.speedCap
+    needRebuild = true
+  end
+  if type(p.avoidCars) == 'boolean' then params.avoidCars = p.avoidCars end
+  if type(p.debugDraw) == 'string' then params.debugDraw = p.debugDraw end
+  if needRebuild and path then rebuildSpeeds() end
+end
+
+-- Receive packed flat array {x, y, vx, vy, ...} (4 floats per obstacle).
+function M.setObstacles(flat)
+  if type(flat) ~= 'table' or #flat < 4 then
+    obstacles = nil
+    return
+  end
+  local out = {}
+  for i = 1, #flat - 3, 4 do
+    out[#out + 1] = { x = flat[i], y = flat[i + 1], vx = flat[i + 2], vy = flat[i + 3] }
+  end
+  obstacles = out
+  obstaclesAge = 0.0
+end
+
+function M.setActive(on)
+  local want = on == true
+  if want == active then return end
+  active = want
+  if active then
+    if ai and ai.setMode then ai.setMode('disabled') end
+    if controller and controller.mainController then
+      if savedGearboxMode == nil and electrics and electrics.values then
+        savedGearboxMode = electrics.values.gearboxMode
+      end
+      if controller.mainController.setGearboxMode then
+        controller.mainController.setGearboxMode('arcade')
+      end
+    end
+    lastSteer = 0.0
+    curIdx = 1
+    needFullSearch = true
+    wheelBaseMeasured = false
+  else
+    driveCar(0, 0, 0, 0)
+    if savedGearboxMode ~= nil and controller and controller.mainController and controller.mainController.setGearboxMode then
+      controller.mainController.setGearboxMode(savedGearboxMode)
+    end
+    savedGearboxMode = nil
+    path = nil
+    obstacles = nil
+    lastSteer = 0.0
+  end
+end
+
+function M.heartbeat()
+  pathAge = 0.0
+end
+
+function M.isActive()
+  return active
+end
+
+function M.onExtensionLoaded()
+  active = false
+  path = nil
+  obstacles = nil
+  lastSteer = 0.0
+  wheelBaseMeasured = false
+end
+
+function M.onExtensionUnloaded()
+  M.setActive(false)
+end
+
+function M.onReset()
+  lastSteer = 0.0
+  curIdx = 1
+  needFullSearch = true
+  wheelBaseMeasured = false
+  if active and controller and controller.mainController and controller.mainController.setGearboxMode then
+    controller.mainController.setGearboxMode('arcade')
+  end
+end
+
+return M

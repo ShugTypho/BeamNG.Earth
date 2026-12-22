@@ -158,7 +158,7 @@ end
 
 function M.updateGFX(dt)
   if not active or not dt or dt <= 0 then return end
-  if ai and ai.mode == 'disabled' then
+  if ai and ai.mode == 'disabled' and not (earthRallyDriver and earthRallyDriver.isActive and earthRallyDriver.isActive()) then
     kt, kb, prevBeta, betaRate = 1.0, 1.0, 0.0, 0.0
     return
   end
