@@ -146,6 +146,13 @@ snapshot.racingLine = true
 intervalCallback()
 scope.toggleRacingLine()
 assert.ok(calls.some(code => code.includes('e.setRacingLine(false)')))
+assert.match(factory().template, /togglePedalAssist\(\)/)
+scope.togglePedalAssist()
+assert.ok(calls.some(code => code.includes('e.setPedalAssist(false)')))
+snapshot.pedalAssist = false
+intervalCallback()
+scope.togglePedalAssist()
+assert.ok(calls.some(code => code.includes('e.setPedalAssist(true)')))
 snapshot.ai.lineMargin = 0.55
 intervalCallback()
 scope.stepParam('lineMargin', 0.1)

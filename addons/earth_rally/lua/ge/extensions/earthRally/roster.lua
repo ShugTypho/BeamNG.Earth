@@ -12,14 +12,7 @@ M.MODES = {
   X = true,
 }
 
--- Distinct fallback paints when mirroring the player's car or when factory paints aren't available.
-local FALLBACK_PAINTS = {
-  { 0.10, 0.30, 1.00 }, -- blue
-  { 0.90, 0.15, 0.15 }, -- red
-  { 0.15, 0.78, 0.25 }, -- green
-  { 0.96, 0.55, 0.08 }, -- orange
-  { 0.68, 0.20, 0.92 }, -- purple
-}
+M.MIN_COLOR_DIST = 0.12
 
 local MODEL_BLACKLIST = {
   atv = true,
@@ -49,14 +42,6 @@ local BAD_NAME_PATTERNS = {
   'ambulance', 'fire', 'stunt', 'baja', 'stripped', 'gambler',
 }
 
-local function makeFallbackPaint(index)
-  local paintFn = rawget(_G, 'createVehiclePaint')
-  if not paintFn then return nil end
-  local c = FALLBACK_PAINTS[((index - 1) % #FALLBACK_PAINTS) + 1]
-  local ok, val = pcall(paintFn, { x = c[1], y = c[2], z = c[3], w = 1 }, { 0.3, 0.4, 0.8, 0 })
-  return ok and val or nil
-end
-
 local function isBadConfigName(key, name)
   local s = (tostring(key or '') .. ' ' .. tostring(name or '')):lower()
   for _, pat in ipairs(BAD_NAME_PATTERNS) do
@@ -73,13 +58,86 @@ local function hasAcceptableBrakes(config)
   return true
 end
 
-local function pickRandomPaintName(modelData)
-  local paints = modelData and modelData.model and modelData.model.paints
-  if type(paints) ~= 'table' then return nil end
-  local keys = {}
-  for k in pairs(paints) do keys[#keys + 1] = k end
-  if #keys == 0 then return nil end
-  return keys[math.random(#keys)]
+local function parseColor(c)
+  if type(c) == 'string' then
+    local r, g, b = c:match('^%s*([%d%.eE%-]+)%s+([%d%.eE%-]+)%s+([%d%.eE%-]+)')
+    r, g, b = tonumber(r), tonumber(g), tonumber(b)
+    if r and g and b then return { r, g, b } end
+  elseif type(c) == 'table' or type(c) == 'userdata' then
+    local ok, r, g, b = pcall(function()
+      if type(c.x) == 'number' and type(c.y) == 'number' and type(c.z) == 'number' then
+        return c.x, c.y, c.z
+      elseif type(c[1]) == 'number' and type(c[2]) == 'number' and type(c[3]) == 'number' then
+        return c[1], c[2], c[3]
+      end
+    end)
+    if ok and r and g and b then return { r, g, b } end
+  end
+  return nil
+end
+
+local function colorDist(a, b)
+  local dr, dg, db = a[1] - b[1], a[2] - b[2], a[3] - b[3]
+  return math.sqrt(dr * dr + dg * dg + db * db)
+end
+
+local function isDistinctColor(rgb, usedColors)
+  if not rgb then return true end
+  for _, u in ipairs(usedColors) do
+    if colorDist(rgb, u) < M.MIN_COLOR_DIST then return false end
+  end
+  return true
+end
+
+local function hsvToRgb(h, s, v)
+  h = (h % 1) * 6
+  local i = math.floor(h)
+  local f = h - i
+  local p = v * (1 - s)
+  local q = v * (1 - f * s)
+  local t = v * (1 - (1 - f) * s)
+  if i == 0 then return v, t, p
+  elseif i == 1 then return q, v, p
+  elseif i == 2 then return p, v, t
+  elseif i == 3 then return p, q, v
+  elseif i == 4 then return t, p, v
+  else return v, p, q end
+end
+
+local function makeMetallicPaint(rgb)
+  local paintFn = rawget(_G, 'createVehiclePaint')
+  if paintFn then
+    local ok, val = pcall(paintFn, { x = rgb[1], y = rgb[2], z = rgb[3], w = 1 }, { 0.4, 0.35, 0.85, 0.05 })
+    if ok and val then return val end
+  end
+  return {
+    baseColor = { rgb[1], rgb[2], rgb[3], 1 },
+    metallic = 0.4,
+    roughness = 0.35,
+    clearcoat = 0.85,
+    clearcoatRoughness = 0.05,
+  }
+end
+
+local function makeDistinctFallbackPaint(usedColors, slotIndex)
+  local baseHue = ((slotIndex or 1) - 1) * 0.61803398875
+  local bestRgb, bestMinDist = nil, -1
+  for k = 0, 11 do
+    local r, g, b = hsvToRgb((baseHue + k / 12) % 1, 0.78, 0.88)
+    local rgb = { r, g, b }
+    if isDistinctColor(rgb, usedColors) then
+      usedColors[#usedColors + 1] = rgb
+      return makeMetallicPaint(rgb)
+    end
+    local minD = math.huge
+    for _, u in ipairs(usedColors) do
+      local d = colorDist(rgb, u)
+      if d < minD then minD = d end
+    end
+    if minD > bestMinDist then bestMinDist, bestRgb = minD, rgb end
+  end
+  usedColors[#usedColors + 1] = bestRgb
+  return makeMetallicPaint(bestRgb)
 end
 
 local function shuffle(t)
@@ -87,6 +145,26 @@ local function shuffle(t)
     local j = math.random(i)
     t[i], t[j] = t[j], t[i]
   end
+end
+
+-- Pick a factory paint name with RGB distance >= MIN_COLOR_DIST from all usedColors,
+-- or fall back to an HSV-spaced metallic paint table when factory colors are exhausted.
+function M.pickDistinctPaint(paints, usedColors, slotIndex)
+  usedColors = usedColors or {}
+  if type(paints) == 'table' then
+    local keys = {}
+    for k in pairs(paints) do keys[#keys + 1] = k end
+    shuffle(keys)
+    for _, k in ipairs(keys) do
+      local def = paints[k]
+      local rgb = parseColor(type(def) == 'table' and def.baseColor or nil)
+      if isDistinctColor(rgb, usedColors) then
+        if rgb then usedColors[#usedColors + 1] = rgb end
+        return k, nil
+      end
+    end
+  end
+  return nil, makeDistinctFallbackPaint(usedColors, slotIndex)
 end
 
 local function vehicleModel(veh)
@@ -174,7 +252,7 @@ local function collectCandidates()
                 label = modelName .. ' ' .. cfgName,
                 className = classData.class.name,
                 pi = classData.performanceIndex,
-                paintName = pickRandomPaintName(md),
+                paints = md.model and md.model.paints or nil,
               }
             end
           end
@@ -280,7 +358,7 @@ function M.pick(playerVeh, count, mode)
     end
   end
 
-  -- Pad any missing slots (or full mirror mode) with the player's own vehicle + distinct rally paints
+  -- Pad any missing slots (or full mirror mode) with the player's own vehicle + distinct paints
   for i = #specs + 1, count do
     specs[i] = {
       model = player.model,
@@ -288,15 +366,18 @@ function M.pick(playerVeh, count, mode)
       label = count > 1 and (player.label .. ' #' .. i) or player.label,
       className = player.className,
       pi = player.pi,
-      paint = makeFallbackPaint(i),
     }
   end
 
-  -- Ensure every chosen spec has a paint fallback if paintName wasn't set
+  -- Assign distinct paints to every rival, starting from the player's current color
+  local usedColors = {}
+  local playerColor = parseColor(playerVeh and playerVeh.color or nil)
+  if playerColor then usedColors[1] = playerColor end
   for i, s in ipairs(specs) do
-    if not s.paintName and not s.paint then
-      s.paint = makeFallbackPaint(i)
-    end
+    local paintName, paint = M.pickDistinctPaint(s.paints, usedColors, i)
+    s.paintName = paintName
+    s.paint = paint
+    s.paints = nil
   end
 
   return {

@@ -70,6 +70,8 @@ angular.module('beamng.apps')
             '{{ data.avoidCars !== false ? \'On\' : \'Off\' }}</button></div>' +
           '<div>Racing line: <button ng-click="toggleRacingLine()" ng-disabled="busy">' +
             '{{ data.racingLine ? \'On\' : \'Off\' }}</button></div>' +
+          '<div>Pedal assist: <button ng-click="togglePedalAssist()" ng-disabled="busy">' +
+            '{{ data.pedalAssist !== false ? \'On\' : \'Off\' }}</button></div>' +
           '<div>AI skill params: <button ng-click="toggleAiParams()" ng-disabled="busy">' +
             '{{ data.aiParams !== false ? \'On\' : \'Off\' }}</button> ' +
             '<button ng-click="toggleAiLab()">{{ showAiLab ? \'Hide AI Lab\' : \'AI Lab\' }}</button></div>' +
@@ -261,6 +263,9 @@ angular.module('beamng.apps')
       }
       scope.toggleRacingLine = function () {
         call('setRacingLine', scope.data.racingLine ? 'false' : 'true')
+      }
+      scope.togglePedalAssist = function () {
+        call('setPedalAssist', scope.data.pedalAssist === false ? 'true' : 'false')
       }
       scope.toggleAiLab = function () {
         scope.showAiLab = !scope.showAiLab
