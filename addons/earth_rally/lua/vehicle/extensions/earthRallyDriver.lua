@@ -30,12 +30,16 @@ local AVOID_LAT_MAX = 2.6      -- lateral overlap threshold for car avoidance (m
 local AVOID_STOP_GAP = 7.5     -- bumper-to-bumper safety gap for stopped cars (m)
 local PATH_TTL_S = 8.0         -- expire stale paths if GE stops heartbeating/updating (s)
 local OBSTACLE_TTL_S = 1.5     -- expire stale GE obstacle snapshots (s)
+local TELEMETRY_INTERVAL_S = 0.25 -- vehicle->GE push interval ONLY when Watch AI logging is active
 
 local active = false
+local telemetryEnabled = false
+local telemetryTimer = 0.0
 local savedGearboxMode = nil
 local wheelBase = 2.6
 local wheelBaseMeasured = false
 local muLogged = false
+local lastMu = 1.0
 local lastSteer = 0.0
 local curIdx = 1
 local needFullSearch = true
@@ -105,6 +109,7 @@ local function rebuildSpeeds()
     mu = clamp(mu, 0.08, 2.5)
   end
   local skill = clamp(params.aggression or 1.0, SKILL_MIN, SKILL_MAX)
+  lastMu = mu
   local aLat = mu * G * BASE_GRIP * skill
   if not muLogged and log then
     muLogged = true
@@ -319,6 +324,23 @@ local function drawDebug()
   end
 end
 
+local function pushTelemetry(dt, thr, brk, str, pbrk, psiE, eY, kRef, vTgt, sAt, pathLen, rL, rR, avoidCap, avoidShift)
+  if not telemetryEnabled then return end
+  telemetryTimer = telemetryTimer + dt
+  if telemetryTimer < TELEMETRY_INTERVAL_S then return end
+  telemetryTimer = 0.0
+  if not (obj and obj.queueGameEngineLua) then return end
+  local vid = (obj.getId and obj:getId()) or rawget(_G, 'objectId') or 0
+  local dmg = (beamstate and type(beamstate.damage) == 'number') and beamstate.damage or 0
+  local capStr = avoidCap and string.format('%.2f', avoidCap) or 'nil'
+  obj:queueGameEngineLua(string.format(
+    'if earthRally_main and earthRally_main.onDriverTelemetry then earthRally_main.onDriverTelemetry(%d,'
+      .. '{thr=%.3f,brk=%.3f,str=%.3f,pbrk=%.0f,psiE=%.3f,eY=%.2f,k=%.4f,vTgt=%.2f,pathS=%.1f,pathLen=%.1f,'
+      .. 'rL=%.2f,rR=%.2f,avoidCap=%s,avoidShift=%.2f,dmg=%.1f,mu=%.3f}) end',
+    vid, thr or 0, brk or 0, str or 0, pbrk or 0, psiE or 0, eY or 0, kRef or 0, vTgt or 0,
+    sAt or 0, pathLen or 0, rL or 0, rR or 0, capStr, avoidShift or 0, dmg, lastMu or 1.0))
+end
+
 function M.updateGFX(dt)
   if not active or not dt or dt <= 0 then return end
   pathAge = pathAge + dt
@@ -329,7 +351,9 @@ function M.updateGFX(dt)
   if not path or #path < 2 or pathAge > PATH_TTL_S then
     local vel = obj and obj.getVelocity and obj:getVelocity()
     local spd = vel and math.sqrt(vel.x * vel.x + vel.y * vel.y) or 0
-    driveCar(0, 0, 0.6, spd < 2.0 and 1 or 0)
+    local pb = spd < 2.0 and 1 or 0
+    driveCar(0, 0, 0.6, pb)
+    pushTelemetry(dt, 0, 0.6, 0, pb, 0, 0, 0, 0, 0, path and #path >= 2 and path[#path].s or 0, 0, 0, nil, 0)
     return
   end
   if not wheelBaseMeasured then measureWheelBase() end
@@ -358,7 +382,9 @@ function M.updateGFX(dt)
   local cx, cy, tx, ty, sAt, rL, rR = projectToPath(pos.x, pos.y, fx, fy)
   -- Stop cleanly if the vehicle has reached the end of the active path without a fresh update.
   if sAt >= path[#path].s - 1.0 then
-    driveCar(0, 0, 0.6, speed < 2.0 and 1 or 0)
+    local pb = speed < 2.0 and 1 or 0
+    driveCar(0, 0, 0.6, pb)
+    pushTelemetry(dt, 0, 0.6, 0, pb, 0, 0, 0, 0, sAt, path[#path].s, rL, rR, nil, 0)
     drawDebug()
     return
   end
@@ -432,6 +458,7 @@ function M.updateGFX(dt)
   end
 
   driveCar(steerCmd, throttle, brake, pbrake)
+  pushTelemetry(dt, throttle, brake, steerCmd, pbrake, psiE, eY, kRef, vTarget, sAt, path[#path].s, rL, rR, avoidCap, avoidShift)
   drawDebug()
 end
 
@@ -516,7 +543,14 @@ function M.setActive(on)
     path = nil
     obstacles = nil
     lastSteer = 0.0
+    telemetryEnabled = false
+    telemetryTimer = 0.0
   end
+end
+
+function M.setTelemetry(on)
+  telemetryEnabled = on == true
+  telemetryTimer = telemetryEnabled and TELEMETRY_INTERVAL_S or 0.0
 end
 
 function M.heartbeat()
@@ -529,6 +563,8 @@ end
 
 function M.onExtensionLoaded()
   active = false
+  telemetryEnabled = false
+  telemetryTimer = 0.0
   path = nil
   obstacles = nil
   lastSteer = 0.0

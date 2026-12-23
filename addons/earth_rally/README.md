@@ -113,5 +113,7 @@ Run `luajit addons/earth_rally/tests/test_rally.lua`, `luajit addons/earth_rally
 `luajit addons/earth_rally/tests/test_scores.lua`, `luajit addons/earth_rally/tests/test_rival.lua` and
 `node addons/earth_rally/tests/test_ui.mjs`. For the import helper run
 `python -m unittest discover -s addons\earth_rally\tests -p test_geojson_to_stage.py`.
+`luajit addons/earth_rally/tests/sim_driver.lua` simulates the Custom AI controller on a simplified vehicle model and
+prints off-line distance, collision and rebase measurements. It has no pass/fail result.
 In-game testing is still needed for the HUD,
 vehicle freeze and teleport behavior.
