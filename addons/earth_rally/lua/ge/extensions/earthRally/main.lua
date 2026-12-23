@@ -358,6 +358,7 @@ local function begin(withRival, withWatch)
         if i > 1 then inst.copySettingsFrom(rival) end
         local spec = picked.specs[i]
         spec.slot = i
+        spec.packSize = n
         spec.aggressionOffset = aggOffset(i, n)
         spec.driveOffset = (i - 1) * (rivalLib.DRIVE_INTERVAL_S / n)
         local okS, whyS = inst.spawn(a, v, stage, track, p, spec)

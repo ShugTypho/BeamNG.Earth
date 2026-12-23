@@ -319,10 +319,10 @@ local RL_RESTORE_CMD =
 function M.new()
   local self = {}
   local id, state, age, track, cps, cpS, owned
-  local label, className, pi, aggressionOffset, driveOffset
+  local label, className, pi, aggressionOffset, driveOffset, packSlot, packSize
   local nextCp, prev, splits, finishTime, gap
   local hint, playerHint, driveTimer, speedTimer, respawnWait, staleCooldown, planEnd, lastChain, lastRawIds, lastTail, rlCommitted, rlCommittedEndS, rlForceStart, lastSpeedCap, lastSentAgg, lastSentAware, launchRevved, lastGeo, wasRebasing, holding, assisted, logging
-  local grace, stuckT, flipT, kick
+  local grace, stuckT, flipT, kick, emptyChainCount
   local crashes, replanSeq, rlAppends, rlRestarts, mapSwaps, lastDiag, lastS, lastSpeed, lastVLat, lastRoadDist
   local aggression = M.AGGRESSION
   local avoidCars = M.AVOID_CARS
@@ -345,18 +345,34 @@ function M.new()
 
   local function reset()
     id, state, age, track, cps, cpS, owned = nil, 'none', 0, nil, nil, nil, true
-    label, className, pi, aggressionOffset, driveOffset = nil, nil, nil, 0, 0
+    label, className, pi, aggressionOffset, driveOffset, packSlot, packSize = nil, nil, nil, 0, 0, 1, 1
     nextCp, prev, splits, finishTime, gap = 1, nil, {}, nil, nil
     hint, playerHint, driveTimer, speedTimer, respawnWait, staleCooldown = nil, nil, 0, 0, 0, 0
     planEnd, lastChain, lastRawIds, lastTail, rlCommitted, rlCommittedEndS, rlForceStart, lastSpeedCap, lastSentAgg, lastSentAware, launchRevved, lastGeo, wasRebasing, holding, assisted = nil, nil, nil, nil, nil, nil, false, nil, nil, nil, false, nil, false, false, false
     logging = false
-    grace, stuckT, flipT, kick = 0, 0, 0, nil
+    grace, stuckT, flipT, kick, emptyChainCount = 0, 0, 0, nil, 0
     crashes, replanSeq, rlAppends, rlRestarts, mapSwaps, lastDiag, lastS, lastSpeed, lastVLat, lastRoadDist = 0, 0, 0, 0, 0, nil, 0, 0, 0, nil
   end
   reset()
 
+  local CUSTOM_BASE_GRIP = 0.95
+  local CUSTOM_SKILL_MIN = 0.60
+  local CUSTOM_SKILL_MAX = 1.00
+  local CUSTOM_THROTTLE_MIN = 0.75
+
   local function effectiveAggression()
     return math.max(M.AGGRESSION_MIN, math.min(M.AGGRESSION_MAX, aggression + (aggressionOffset or 0)))
+  end
+
+  -- Custom AI difficulty skill in [0.60, 1.00]: spreads multi-rival packs downward from the
+  -- chosen difficulty so fast rivals never bunch at the 1.0 ceiling.
+  local function customSkill()
+    local base = math.max(CUSTOM_SKILL_MIN, math.min(CUSTOM_SKILL_MAX, aggression))
+    local spread = 0
+    if (packSize or 1) > 1 and (packSlot or 1) > 1 then
+      spread = -((packSlot - 1) * (0.12 / (packSize - 1)))
+    end
+    return math.max(CUSTOM_SKILL_MIN, math.min(CUSTOM_SKILL_MAX, base + spread))
   end
 
   local function paramsSnippet()
@@ -813,8 +829,9 @@ function M.new()
       nodeCount = #chain
       if #chain == 0 then
         if customDriver then
-          local remRunway = planEnd and (planEnd - s) or 0
-          if remRunway < 40 then
+          emptyChainCount = (emptyChainCount or 0) + 1
+          local shouldStop = (planEnd and (planEnd - s) < 40) or ((not planEnd) and emptyChainCount >= 3)
+          if shouldStop then
             planEnd = nil
             command(obj, "if earthRallyDriver then earthRallyDriver.setActive(false) end; ai.setMode('stop')")
           end
@@ -827,6 +844,7 @@ function M.new()
         end
         return
       end
+      emptyChainCount = 0
       if not stalled and lastTail and rawIds[#rawIds] == lastTail then
         needReplan = false
       end
@@ -856,15 +874,15 @@ function M.new()
               }
             end
           end
-          local effAgg = effectiveAggression()
-          local fricMult = aiParams and params.staticFrictionCoefMult or 0.95
-          local qssLat = math.min(effAgg, fricMult) * 9.81 * 0.85
+          local skill = customSkill()
+          local qssLat = 9.81 * CUSTOM_BASE_GRIP * skill
+          local tCap = CUSTOM_THROTTLE_MIN + (1.0 - CUSTOM_THROTTLE_MIN) * ((skill - CUSTOM_SKILL_MIN) / (CUSTOM_SKILL_MAX - CUSTOM_SKILL_MIN))
           local rl = (src ~= 'sample' and #rlIds >= 2) and raceline.solve(rlIds, nodes, pos, {
             carWidth = carW,
             safetyMargin = lineMargin,
             entrySpeed = speed,
             pinStart = pinStart,
-            qssProfile = { lat = qssLat, brk = qssLat * 0.90, acc = math.min(qssLat * 0.65, 7.5), top = cap or 55.0 },
+            qssProfile = { lat = qssLat, brk = qssLat * 0.90, acc = math.min(qssLat * 0.65, 7.5) * tCap, top = cap or 55.0 },
             centerlineOnly = not racingLine,
             groundZ = function(gx, gy, fz) return groundZ(a, gx, gy, fz) end,
           }) or nil
@@ -894,15 +912,14 @@ function M.new()
               local rR = pt.rR or pt.r or 3.5
               flat[#flat + 1] = string.format('%.2f,%.2f,%.2f,%.5f,%.2f,%.2f', pt.x, pt.y, pt.z, pt.k or 0, rL, rR)
             end
-            local effAgg = effectiveAggression()
-            local fricMult = aiParams and params.staticFrictionCoefMult or 0.95
+            local skill = customSkill()
             command(obj, string.format(
               "if not earthRallyDriver and extensions and extensions.load then extensions.load('earthRallyDriver') end; "
                 .. "if earthRallyDriver then "
-                .. "earthRallyDriver.setParams({aggression=%.2f, frictionMult=%.2f, speedCap=%.2f, avoidCars=%s, debugDraw='%s'}); "
+                .. "earthRallyDriver.setParams({aggression=%.2f, speedCap=%.2f, avoidCars=%s, debugDraw='%s'}); "
                 .. "earthRallyDriver.setPath({%s}); "
                 .. "earthRallyDriver.setActive(true) end",
-              effAgg, fricMult, cap or M.UNLIMITED_SPEED, avoidCars and 'true' or 'false', debugDraw, table.concat(flat, ',')))
+              skill, cap or M.UNLIMITED_SPEED, avoidCars and 'true' or 'false', debugDraw, table.concat(flat, ',')))
             rlCommitted, rlCommittedEndS, rlForceStart = nil, nil, false
           end
         end
@@ -1185,7 +1202,7 @@ function M.new()
 
   local function applyAggression(obj, s, speed)
     if rubberBand then return end
-    local target = customDriver and effectiveAggression()
+    local target = customDriver and customSkill()
       or M.scheduledAggression(effectiveAggression(), M.curvatureAhead(track, s, speed), aggStraightBonus)
     if lastSentAgg and math.abs(target - lastSentAgg) < 0.02 then return end
     lastSentAgg = target
@@ -1346,6 +1363,8 @@ function M.new()
     pi = spec and spec.pi or nil
     aggressionOffset = (spec and spec.aggressionOffset) or 0
     driveOffset = (spec and spec.driveOffset) or 0
+    packSlot = (spec and spec.slot) or 1
+    packSize = (spec and spec.packSize) or 1
     return true
   end
 
@@ -1575,8 +1594,9 @@ function M.new()
     lastSentAgg = nil
     local obj = object()
     if obj and state == 'racing' and not holding then
-      local target = (rubberBand or customDriver) and effectiveAggression()
-        or M.scheduledAggression(effectiveAggression(), M.curvatureAhead(track, lastS, lastSpeed), aggStraightBonus)
+      local target = customDriver and customSkill()
+        or (rubberBand and effectiveAggression()
+        or M.scheduledAggression(effectiveAggression(), M.curvatureAhead(track, lastS, lastSpeed), aggStraightBonus))
       lastSentAgg = target
       if customDriver then
         command(obj, string.format('if earthRallyDriver then earthRallyDriver.setParams({aggression=%.2f}) end', target))
@@ -1636,8 +1656,7 @@ function M.new()
     local obj = object()
     if obj and state == 'racing' and not holding then
       if customDriver then
-        local fricMult = aiParams and params.staticFrictionCoefMult or 0.95
-        command(obj, string.format('if earthRallyDriver then earthRallyDriver.setParams({frictionMult=%.2f}) end', fricMult))
+        -- Custom AI uses its own calibrated BASE_GRIP * skill; Stock AI params toggle does not alter it.
       elseif aiParams then
         command(obj, paramsSnippet() .. speedProfileSnippet())
       elseif racingLine then
@@ -1726,9 +1745,6 @@ function M.new()
     local obj = object()
     if obj and state == 'racing' and not holding then
       if customDriver then
-        if name == 'staticFrictionCoefMult' or reenabled then
-          command(obj, string.format('if earthRallyDriver then earthRallyDriver.setParams({frictionMult=%.2f}) end', params.staticFrictionCoefMult))
-        end
         return true
       end
       if racingLine and name == 'turnForceCoef' then
@@ -1858,6 +1874,7 @@ function M.new()
   -- (otherwise let the vehicle-Lua heartbeat re-bind the existing chain without mid-corner restarts).
   function self.onRebasing()
     prev, planEnd, lastChain, lastRawIds, lastTail, rlCommitted, rlCommittedEndS, rlForceStart, lastSpeedCap = nil, nil, nil, nil, nil, nil, nil, true, nil
+    emptyChainCount = 0
     if customDriver and not wasRebasing then
       local obj = object()
       if obj then
@@ -1869,6 +1886,7 @@ function M.new()
 
   function self.rebased()
     prev, planEnd, lastChain, lastRawIds, lastTail, rlCommitted, rlCommittedEndS, rlForceStart, lastSpeedCap = nil, nil, nil, nil, nil, nil, nil, true, nil
+    emptyChainCount = 0
     wasRebasing = false
     local obj = object()
     if obj then
