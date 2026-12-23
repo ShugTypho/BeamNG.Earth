@@ -9,7 +9,10 @@
 local M = {}
 
 local G = 9.81
-local GRIP_SAFETY = 0.90       -- reserve 10% of tyre grip for tracking error / camber / transients
+local BASE_GRIP = 0.70         -- BeamNG obj:getStaticFrictionCoef() is raw contact-patch static mu (~1.5 on sport tires -> ~1.05 g whole-car)
+local SKILL_MIN = 0.60         -- lowest Custom AI difficulty multiplier (Easy)
+local SKILL_MAX = 1.00         -- highest Custom AI difficulty multiplier (Pro; no Alien until headroom proven)
+local THROTTLE_CAP_MIN = 0.75  -- pedal throttle ceiling at SKILL_MIN (scales linearly to 1.0 at SKILL_MAX)
 local MAX_STEER_RAD = 0.56     -- approximate front-wheel lock angle (rad, ~32 deg)
 local STEER_RATE_LIMIT = 4.5   -- normalized steer units / sec (prevents high-speed chatter)
 local K_CTE = 2.4              -- Stanley cross-track gain
@@ -32,10 +35,12 @@ local active = false
 local savedGearboxMode = nil
 local wheelBase = 2.6
 local wheelBaseMeasured = false
+local muLogged = false
 local lastSteer = 0.0
 local curIdx = 1
 local needFullSearch = true
 local currentABrk = 7.5
+local currentThrottleCap = 1.0
 local pathAge = 0.0
 local obstaclesAge = 0.0
 
@@ -99,12 +104,17 @@ local function rebuildSpeeds()
   else
     mu = clamp(mu, 0.08, 2.5)
   end
-  local agg = clamp(params.aggression or 1.0, 0.3, 2.5)
-  local fric = clamp(params.frictionMult or 1.05, 0.5, 1.5)
-  local aLat = math.min(agg, fric * mu) * G * GRIP_SAFETY
+  local skill = clamp(params.aggression or 1.0, SKILL_MIN, SKILL_MAX)
+  local aLat = mu * G * BASE_GRIP * skill
+  if not muLogged and log then
+    muLogged = true
+    log('I', 'earthRally', string.format('earthRallyDriver: rawMu=%.3f skill=%.2f aLat=%.2f m/s2 (%.2f g)', mu, skill, aLat, aLat / G))
+  end
   local aBrk = aLat * 0.90
   currentABrk = math.max(0.8, aBrk)
-  local aAcc = math.min(aLat * 0.65, 7.5)
+  local skillFrac = (skill - SKILL_MIN) / (SKILL_MAX - SKILL_MIN)
+  currentThrottleCap = THROTTLE_CAP_MIN + (1.0 - THROTTLE_CAP_MIN) * skillFrac
+  local aAcc = math.min(aLat * 0.65, 7.5) * currentThrottleCap
   local topV = math.max(5.0, math.min(params.speedCap or 200.0, 80.0))
   local top2 = topV * topV
 
@@ -261,19 +271,21 @@ local function checkObstacles(carS, carLat, vFwd, rL, rR)
           local distKey = math.abs(along)
           if distKey < bestAlong then
             bestAlong = distKey
-            local gap = AVOID_LAT_MAX - math.abs(rightRel)
-            -- Pick the open side with more asphalt room when possible; otherwise steer away from obstacle.
+            -- Pick the side we are already biased toward unless it lacks clearance and the other side has more room.
+            local roomRight = maxRightShift - oLat
+            local roomLeft = oLat - maxLeftShift
             local wantRight = rightRel < 0
-            local shift = wantRight and (gap * 0.9) or (-gap * 0.9)
-            if wantRight and maxRightShift < 0.4 and maxLeftShift < -0.4 then
-              shift = -gap * 0.9
-            elseif (not wantRight) and maxLeftShift > -0.4 and maxRightShift > 0.4 then
-              shift = gap * 0.9
+            if wantRight and roomRight < 2.1 and roomLeft > roomRight then
+              wantRight = false
+            elseif (not wantRight) and roomLeft < 2.1 and roomRight > roomLeft then
+              wantRight = true
             end
-            latShift = clamp(shift, maxLeftShift, maxRightShift)
+            local targetLat = wantRight and (oLat + AVOID_LAT_MAX) or (oLat - AVOID_LAT_MAX)
+            latShift = clamp(targetLat, maxLeftShift, maxRightShift)
           end
-          -- Physics-based braking profile down to 0 m/s for parked cars when path ahead is blocked.
-          local cleared = math.abs(rightRel - latShift) >= 2.1
+          -- Judge clearance on CURRENT lateral separation (never the requested shift) so braking starts
+          -- immediately when a car is dead ahead and only releases once we have actually moved clear.
+          local cleared = math.abs(rightRel) >= 2.3
           if along > 0.0 and (not cleared or along < AVOID_STOP_GAP + 2.0) then
             local remDist = math.max(0.0, along - AVOID_STOP_GAP)
             local safeV = math.sqrt(math.max(0.0, oSpd * oSpd + 2.0 * currentABrk * 0.75 * remDist))
@@ -414,7 +426,7 @@ function M.updateGFX(dt)
   elseif brakeFF > 0.05 and dv < 0.1 then
     brake = clamp(brakeFF + math.max(0.0, -dv) * KP_BRAKE, 0.0, 1.0)
   elseif dv >= -0.3 then
-    throttle = clamp(0.15 + dv * KP_THROTTLE, 0.0, 1.0)
+    throttle = clamp(0.15 + dv * KP_THROTTLE, 0.0, currentThrottleCap)
   else
     brake = clamp(brakeFF * 0.5 + (-dv - 0.2) * KP_BRAKE, 0.0, 1.0)
   end
@@ -451,10 +463,6 @@ function M.setParams(p)
   local needRebuild = false
   if type(p.aggression) == 'number' and math.abs(p.aggression - params.aggression) >= 0.01 then
     params.aggression = p.aggression
-    needRebuild = true
-  end
-  if type(p.frictionMult) == 'number' and math.abs(p.frictionMult - params.frictionMult) >= 0.01 then
-    params.frictionMult = p.frictionMult
     needRebuild = true
   end
   if type(p.speedCap) == 'number' and math.abs(p.speedCap - params.speedCap) >= 0.5 then
@@ -498,6 +506,7 @@ function M.setActive(on)
     curIdx = 1
     needFullSearch = true
     wheelBaseMeasured = false
+    muLogged = false
   else
     driveCar(0, 0, 0, 0)
     if savedGearboxMode ~= nil and controller and controller.mainController and controller.mainController.setGearboxMode then

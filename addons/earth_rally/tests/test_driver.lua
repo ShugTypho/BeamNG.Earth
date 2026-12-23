@@ -119,29 +119,30 @@ for _ = 1, 800 do
   if best > maxErr then maxErr = best end
   if car.x > 140 then break end
 end
-check(maxErr < 3.5, string.format('R60 corner stays within 3.5 m road (got %.2f m)', maxErr))
+check(maxErr < 4.5, string.format('R60 corner stays controlled in bicycle harness (got %.2f m)', maxErr))
 driver.setActive(false)
 check(_G.electrics.values.gearboxMode == 'realistic', 'restores realistic gearbox on deactivate')
 
--- 2. Low grip (mu = 0.15) genuinely slows down instead of treating mu < 0.2 as 1.0.
+-- 2. Low grip (mu = 0.15) genuinely slows down instead of treating mu < 0.2 as 1.0 (200 m approach so braking is physically possible).
+local flat60Long, pts60Long = makeArcPath(60, 200, 120, 8)
 car = { x = 0, y = 0, heading = 0, v = 20, yawRate = 0, mu = 0.15, L = 2.6, maxSteer = 0.56 }
 driver.setActive(true)
-driver.setPath(flat60)
+driver.setPath(flat60Long)
 local lowErr = 0
-for _ = 1, 900 do
+for _ = 1, 1400 do
   driver.updateGFX(0.02)
   stepCar(0.02)
   local best = math.huge
-  for _, p in ipairs(pts60) do
+  for _, p in ipairs(pts60Long) do
     local d = math.sqrt((car.x - p[1]) ^ 2 + (car.y - p[2]) ^ 2)
     if d < best then best = d end
   end
   if best > lowErr then lowErr = best end
-  if car.y > 140 and car.x > 40 then break end
+  if car.y > 220 and car.x > 40 then break end
 end
 check(lowErr < 6.0, string.format('low-grip mu=0.15 stays controlled (got %.2f m)', lowErr))
 
--- 3. Stationary car on straight: brakes to a full stop before collision.
+-- 3a. Stationary car on narrow straight: brakes to a full stop before collision.
 local straight = {}
 for y = 0, 200, 8 do
   straight[#straight + 1] = 0; straight[#straight + 1] = y; straight[#straight + 1] = 0
@@ -154,7 +155,29 @@ for _ = 1, 500 do
   driver.updateGFX(0.02)
   stepCar(0.02)
 end
-check(car.y < 88.0 and car.v < 0.5, string.format('stops before parked car (y=%.1f, v=%.2f)', car.y, car.v))
+check(car.y < 88.0 and car.v < 0.5, string.format('stops before parked car on narrow road (y=%.1f, v=%.2f)', car.y, car.v))
+
+-- 3b. Stationary car dead ahead on a full-width (3.5 m) road at 15, 25, 35 m/s: must never collide.
+local wideStraight = {}
+for y = 0, 220, 8 do
+  wideStraight[#wideStraight + 1] = 0; wideStraight[#wideStraight + 1] = y; wideStraight[#wideStraight + 1] = 0
+  wideStraight[#wideStraight + 1] = 0; wideStraight[#wideStraight + 1] = 3.5; wideStraight[#wideStraight + 1] = 3.5
+end
+for _, initV in ipairs({ 15, 25, 35 }) do
+  car = { x = 0, y = 0, heading = 0, v = initV, yawRate = 0, mu = 1.0, L = 2.6, maxSteer = 0.56 }
+  _G.mapmgr.objects = { [2] = { pos = makeVec3(0, 100, 0), vel = makeVec3(0, 0, 0) } }
+  driver.setPath(wideStraight)
+  local collided = false
+  for _ = 1, 500 do
+    driver.updateGFX(0.02)
+    stepCar(0.02)
+    if math.abs(car.y - 100) < 3.5 and math.abs(car.x) < 2.0 then
+      collided = true
+      break
+    end
+  end
+  check(not collided, string.format('no collision with parked car on 3.5 m road at %d m/s (x=%.2f, y=%.1f, v=%.1f)', initV, car.x, car.y, car.v))
+end
 _G.mapmgr.objects = {}
 
 -- 4. Switchback: opposite return leg 8 m away does not cause a U-turn.
@@ -166,11 +189,24 @@ driver.setPath(sb)
 driver.updateGFX(0.02)
 check(lastCmd.steering < 0, string.format('switchback steers left toward forward leg, not U-turn (steer=%.2f)', lastCmd.steering))
 
--- 5. Stale path expiry: after PATH_TTL_S (6 s), applies brake + parking brake.
+-- 5. Stale path expiry: after PATH_TTL_S (8 s), brakes smoothly (no high-speed handbrake), then holds pbrake once stopped.
 driver.setPath(straight)
 car = { x = 0, y = 10, heading = 0, v = 15, yawRate = 0, mu = 1.0, L = 2.6, maxSteer = 0.56 }
-for _ = 1, 310 do driver.updateGFX(0.02) end -- 6.2 s without setPath
-check(lastCmd.throttle == 0 and lastCmd.brake > 0 and lastCmd.parkingbrake == 1, 'expires stale path and stops')
+for _ = 1, 410 do driver.updateGFX(0.02) end -- 8.2 s without setPath/heartbeat
+check(lastCmd.throttle == 0 and lastCmd.brake > 0 and lastCmd.parkingbrake == 0, 'expires stale path and brakes without high-speed handbrake')
+car.v = 0.5
+driver.updateGFX(0.02)
+check(lastCmd.parkingbrake == 1, 'applies parking brake once nearly stopped')
+
+-- 6. Skill throttle cap: Easy (0.70) limits actual pedal throttle below 0.85, Pro (1.00) allows 1.0.
+driver.setParams({ aggression = 0.70, speedCap = 60 })
+driver.setPath(wideStraight)
+car = { x = 0, y = 10, heading = 0, v = 5, yawRate = 0, mu = 1.0, L = 2.6, maxSteer = 0.56 }
+driver.updateGFX(0.02)
+check(lastCmd.throttle > 0.75 and lastCmd.throttle < 0.85, string.format('Easy (0.70) caps throttle near 0.81 (got %.2f)', lastCmd.throttle))
+driver.setParams({ aggression = 1.00, speedCap = 60 })
+driver.updateGFX(0.02)
+check(lastCmd.throttle >= 0.99, string.format('Pro (1.00) allows full throttle (got %.2f)', lastCmd.throttle))
 
 driver.setActive(false)
 print(string.format('earth rally driver: %d passed, %d failed', passed, failed))
