@@ -68,8 +68,6 @@ angular.module('beamng.apps')
             '<button ng-click="stepParam(\'aggStraightBonus\', 0.05)" ng-disabled="busy">+</button></div>' +
           '<div>Avoid cars: <button ng-click="toggleAvoidCars()" ng-disabled="busy">' +
             '{{ data.avoidCars !== false ? \'On\' : \'Off\' }}</button></div>' +
-          '<div>Racing line: <button ng-click="toggleRacingLine()" ng-disabled="busy">' +
-            '{{ data.racingLine ? \'On\' : \'Off\' }}</button></div>' +
           '<div>Pedal assist: <button ng-click="togglePedalAssist()" ng-disabled="busy">' +
             '{{ data.pedalAssist !== false ? \'On\' : \'Off\' }}</button></div>' +
           '<div>Custom AI: <button ng-click="toggleCustomDriver()" ng-disabled="busy">' +
@@ -262,9 +260,6 @@ angular.module('beamng.apps')
       }
       scope.toggleAiParams = function () {
         call('setAiParams', scope.data.aiParams === false ? 'true' : 'false')
-      }
-      scope.toggleRacingLine = function () {
-        call('setRacingLine', scope.data.racingLine ? 'false' : 'true')
       }
       scope.togglePedalAssist = function () {
         call('setPedalAssist', scope.data.pedalAssist === false ? 'true' : 'false')

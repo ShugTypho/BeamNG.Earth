@@ -5,7 +5,8 @@ local scores = require('earthRally/scores').new()
 local rivalLib = require('earthRally/rival')
 local roster = require('earthRally/roster')
 local rival = rivalLib.new()
-local aitest = require('earthRally/aitest').new()
+local aitestLib = require('earthRally/aitest')
+local aitest = aitestLib.new()
 local STAGE_FILE = '/art/earthRally/stages.json'
 local COUNTDOWN = 3
 local TELEPORT_TIMEOUT = 180
@@ -98,6 +99,7 @@ local function cancel(reason)
   else
     aitest.cancel()
   end
+  rival.setTelemetry(false)
   despawnRivals()
   raceMode, watchMode, lastWatchCrashes = false, false, 0
   local ok, why = release()
@@ -544,6 +546,9 @@ function M.onRivalStalePath(vehId)
   for _, r in ipairs(rivals) do r.requestReplan(vehId) end
   if #rivals == 0 then rival.requestReplan(vehId) end
 end
+function M.onDriverTelemetry(vehId, st)
+  if watchMode then rival.onDriverTelemetry(vehId, st) end
+end
 
 function M.onVehicleSwitched(oldId, newId)
   if runVehicle and oldId == runVehicle and newId ~= oldId then cancel('Stage cancelled: vehicle changed.') end
@@ -652,7 +657,9 @@ function M.onUpdate(dtReal, dtSim)
       if watchMode then
         local model = v.JBeam or (v.getJBeamFilename and v:getJBeamFilename())
         local stg = activeStage or list[selected]
-        aitest.start(stg and stg.name, { model = model, config = v.partConfig }, rival.aiConfig())
+        local meta = aitestLib.routeMeta(stg and stg.name, rival.track())
+        rival.setTelemetry(true)
+        aitest.start(stg and stg.name, { model = model, config = v.partConfig }, rival.aiConfig(), meta)
         lastWatchCrashes = 0
       end
       adhocTeleported = false
@@ -688,7 +695,9 @@ function M.onUpdate(dtReal, dtSim)
         aitest.noteCrash()
         lastWatchCrashes = lastWatchCrashes + 1
       end
-      aitest.tick(dtSim, elapsed, tel.s, tel.speed, tel.vLat, tel.roadDist, tel.diag)
+      aitest.tick(dtSim, elapsed, tel.s, tel.speed, tel.vLat, tel.roadDist, tel.diag, {
+        lat = tel.lat, lon = tel.lon, z = tel.z, dmg = tel.dmg, driver = tel.driver, trace = tel.trace,
+      })
     end
   end
   if previous then
@@ -731,6 +740,7 @@ function M.onUpdate(dtReal, dtSim)
         if watchMode then
           local tel = rival.telemetry()
           aitest.finish('finished', splitTime, splits, tel.s, tel.total)
+          rival.setTelemetry(false)
           despawnRivals()
           watchMode, lastWatchCrashes = false, 0
           local saved = not aitest.summary().warning

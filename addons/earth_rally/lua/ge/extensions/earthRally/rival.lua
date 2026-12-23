@@ -319,11 +319,12 @@ local RL_RESTORE_CMD =
 function M.new()
   local self = {}
   local id, state, age, track, cps, cpS, owned
-  local label, className, pi, aggressionOffset, driveOffset, packSlot, packSize
+  local label, className, pi, aggressionOffset, driveOffset
   local nextCp, prev, splits, finishTime, gap
   local hint, playerHint, driveTimer, speedTimer, respawnWait, staleCooldown, planEnd, lastChain, lastRawIds, lastTail, rlCommitted, rlCommittedEndS, rlForceStart, lastSpeedCap, lastSentAgg, lastSentAware, launchRevved, lastGeo, wasRebasing, holding, assisted, logging
-  local grace, stuckT, flipT, kick, emptyChainCount
+  local grace, stuckT, flipT, kick
   local crashes, replanSeq, rlAppends, rlRestarts, mapSwaps, lastDiag, lastS, lastSpeed, lastVLat, lastRoadDist
+  local ext = {} -- grouped state (keeps closure upvalues well below LuaJIT's 60-upvalue limit)
   local aggression = M.AGGRESSION
   local avoidCars = M.AVOID_CARS
   local racing = M.RACING
@@ -345,13 +346,15 @@ function M.new()
 
   local function reset()
     id, state, age, track, cps, cpS, owned = nil, 'none', 0, nil, nil, nil, true
-    label, className, pi, aggressionOffset, driveOffset, packSlot, packSize = nil, nil, nil, 0, 0, 1, 1
+    label, className, pi, aggressionOffset, driveOffset = nil, nil, nil, 0, 0
     nextCp, prev, splits, finishTime, gap = 1, nil, {}, nil, nil
     hint, playerHint, driveTimer, speedTimer, respawnWait, staleCooldown = nil, nil, 0, 0, 0, 0
     planEnd, lastChain, lastRawIds, lastTail, rlCommitted, rlCommittedEndS, rlForceStart, lastSpeedCap, lastSentAgg, lastSentAware, launchRevved, lastGeo, wasRebasing, holding, assisted = nil, nil, nil, nil, nil, nil, false, nil, nil, nil, false, nil, false, false, false
     logging = false
-    grace, stuckT, flipT, kick, emptyChainCount = 0, 0, 0, nil, 0
+    grace, stuckT, flipT, kick = 0, 0, 0, nil
     crashes, replanSeq, rlAppends, rlRestarts, mapSwaps, lastDiag, lastS, lastSpeed, lastVLat, lastRoadDist = 0, 0, 0, 0, 0, nil, 0, 0, 0, nil
+    ext.packSlot, ext.packSize, ext.emptyChainCount = 1, 1, 0
+    ext.lastPosZ, ext.lastDamage, ext.driverState, ext.lastTrace, ext.telemetryActive = nil, 0, nil, nil, false
   end
   reset()
 
@@ -369,8 +372,8 @@ function M.new()
   local function customSkill()
     local base = math.max(CUSTOM_SKILL_MIN, math.min(CUSTOM_SKILL_MAX, aggression))
     local spread = 0
-    if (packSize or 1) > 1 and (packSlot or 1) > 1 then
-      spread = -((packSlot - 1) * (0.12 / (packSize - 1)))
+    if (ext.packSize or 1) > 1 and (ext.packSlot or 1) > 1 then
+      spread = -((ext.packSlot - 1) * (0.12 / (ext.packSize - 1)))
     end
     return math.max(CUSTOM_SKILL_MIN, math.min(CUSTOM_SKILL_MAX, base + spread))
   end
@@ -829,8 +832,8 @@ function M.new()
       nodeCount = #chain
       if #chain == 0 then
         if customDriver then
-          emptyChainCount = (emptyChainCount or 0) + 1
-          local shouldStop = (planEnd and (planEnd - s) < 40) or ((not planEnd) and emptyChainCount >= 3)
+          ext.emptyChainCount = (ext.emptyChainCount or 0) + 1
+          local shouldStop = (planEnd and (planEnd - s) < 40) or ((not planEnd) and ext.emptyChainCount >= 3)
           if shouldStop then
             planEnd = nil
             command(obj, "if earthRallyDriver then earthRallyDriver.setActive(false) end; ai.setMode('stop')")
@@ -844,7 +847,7 @@ function M.new()
         end
         return
       end
-      emptyChainCount = 0
+      ext.emptyChainCount = 0
       if not stalled and lastTail and rawIds[#rawIds] == lastTail then
         needReplan = false
       end
@@ -917,10 +920,39 @@ function M.new()
               "if not earthRallyDriver and extensions and extensions.load then extensions.load('earthRallyDriver') end; "
                 .. "if earthRallyDriver then "
                 .. "earthRallyDriver.setParams({aggression=%.2f, speedCap=%.2f, avoidCars=%s, debugDraw='%s'}); "
+                .. "earthRallyDriver.setTelemetry(%s); "
                 .. "earthRallyDriver.setPath({%s}); "
                 .. "earthRallyDriver.setActive(true) end",
-              skill, cap or M.UNLIMITED_SPEED, avoidCars and 'true' or 'false', debugDraw, table.concat(flat, ',')))
+              skill, cap or M.UNLIMITED_SPEED, avoidCars and 'true' or 'false', debugDraw,
+              ext.telemetryActive and 'true' or 'false', table.concat(flat, ',')))
             rlCommitted, rlCommittedEndS, rlForceStart = nil, nil, false
+            if ext.telemetryActive and a.toGeo then
+              local function r5(v) return math.floor(v * 100000 + 0.5) / 100000 end
+              local function r2(v) return math.floor(v * 100 + 0.5) / 100 end
+              local function r1(v) return math.floor(v * 10 + 0.5) / 10 end
+              local function r4(v) return math.floor(v * 10000 + 0.5) / 10000 end
+              local tNodes, tLine = {}, {}
+              for i = 1, #rlIds do
+                local nd = nodes[rlIds[i]]
+                if nd and nd.pos then
+                  local nLat, nLon = a.toGeo(nd.pos.x, nd.pos.y, nd.pos.z or pos.z)
+                  if nLat then
+                    tNodes[#tNodes + 1] = { lat = r5(nLat), lon = r5(nLon), z = r1(nd.pos.z or pos.z), r = r2(nd.radius or 3.5) }
+                  end
+                end
+              end
+              for i = 1, #pts do
+                local pt = pts[i]
+                local pLat, pLon = a.toGeo(pt.x, pt.y, pt.z or pos.z)
+                if pLat then
+                  tLine[#tLine + 1] = {
+                    lat = r5(pLat), lon = r5(pLon), z = r1(pt.z or pos.z),
+                    k = r4(pt.k or 0), rL = r2(pt.rL or pt.r or 3.5), rR = r2(pt.rR or pt.r or 3.5),
+                  }
+                end
+              end
+              ext.lastTrace = { seq = replanSeq + 1, s = r1(s), src = src, nodes = tNodes, line = tLine }
+            end
           end
         end
       elseif racingLine and src ~= 'sample' and #rlIds >= 2 then
@@ -1363,8 +1395,8 @@ function M.new()
     pi = spec and spec.pi or nil
     aggressionOffset = (spec and spec.aggressionOffset) or 0
     driveOffset = (spec and spec.driveOffset) or 0
-    packSlot = (spec and spec.slot) or 1
-    packSize = (spec and spec.packSize) or 1
+    ext.packSlot = (spec and spec.slot) or 1
+    ext.packSize = (spec and spec.packSize) or 1
     return true
   end
 
@@ -1433,6 +1465,12 @@ function M.new()
     if not lat then return true end
     local here = { lat = lat, lon = lon }
     lastGeo = here
+    ext.lastPosZ = pos.z
+    if ext.telemetryActive then
+      local mp = rawget(_G, 'map')
+      local mo = mp and mp.objects and mp.objects[id]
+      if mo and type(mo.damage) == 'number' then ext.lastDamage = mo.damage end
+    end
     local s, index, roadDist = M.progress(track, here, hint)
     hint = index
     lastS = s or lastS
@@ -1683,6 +1721,7 @@ function M.new()
   function self.setCustomDriver(value)
     if type(value) ~= 'boolean' then return false, 'Invalid custom-driver setting.' end
     customDriver = value
+    if customDriver then racingLine = true end
     planEnd, lastTail, rlCommitted, rlCommittedEndS, rlForceStart, lastSentAgg, lastSentAware = nil, nil, nil, nil, true, nil, nil
     local obj = object()
     if obj and (state == 'racing' or state == 'held') then
@@ -1814,12 +1853,39 @@ function M.new()
     }
   end
 
+  function self.setTelemetry(on)
+    ext.telemetryActive = on == true
+    if not ext.telemetryActive then ext.driverState, ext.lastTrace = nil, nil end
+    local obj = object()
+    if obj and customDriver then
+      command(obj, string.format('if earthRallyDriver and earthRallyDriver.setTelemetry then earthRallyDriver.setTelemetry(%s) end',
+        ext.telemetryActive and 'true' or 'false'))
+    end
+  end
+
+  function self.onDriverTelemetry(vehId, st)
+    if ext.telemetryActive and id and vehId == id and type(st) == 'table' then
+      ext.driverState = st
+      if type(st.dmg) == 'number' then ext.lastDamage = st.dmg end
+    end
+  end
+
+  function self.track()
+    return track
+  end
+
   function self.telemetry()
     return {
       s = lastS,
       speed = lastSpeed,
       vLat = lastVLat,
       roadDist = lastRoadDist,
+      lat = lastGeo and lastGeo.lat or nil,
+      lon = lastGeo and lastGeo.lon or nil,
+      z = ext.lastPosZ,
+      dmg = (ext.driverState and ext.driverState.dmg) or ext.lastDamage,
+      driver = ext.driverState,
+      trace = ext.lastTrace,
       crashes = crashes,
       diag = lastDiag,
       total = track and track.total or nil,
@@ -1874,7 +1940,7 @@ function M.new()
   -- (otherwise let the vehicle-Lua heartbeat re-bind the existing chain without mid-corner restarts).
   function self.onRebasing()
     prev, planEnd, lastChain, lastRawIds, lastTail, rlCommitted, rlCommittedEndS, rlForceStart, lastSpeedCap = nil, nil, nil, nil, nil, nil, nil, true, nil
-    emptyChainCount = 0
+    ext.emptyChainCount = 0
     if customDriver and not wasRebasing then
       local obj = object()
       if obj then
@@ -1886,7 +1952,7 @@ function M.new()
 
   function self.rebased()
     prev, planEnd, lastChain, lastRawIds, lastTail, rlCommitted, rlCommittedEndS, rlForceStart, lastSpeedCap = nil, nil, nil, nil, nil, nil, nil, true, nil
-    emptyChainCount = 0
+    ext.emptyChainCount = 0
     wasRebasing = false
     local obj = object()
     if obj then

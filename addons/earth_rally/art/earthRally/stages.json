@@ -83,6 +83,20 @@
       "checkpoints": [
         { "name": "Finish", "lat": 52.671493, "lon": 13.282165, "radius": 20 }
       ]
+    },
+    {
+      "name": "Pikes Peak",
+      "start": { "lat": 38.92224, "lon": -105.03547 },
+      "checkpoints": [
+        { "name": "Checkpoint 1", "lat": 38.90913833492688, "lon": -105.05404433301463, "radius": 20 },
+        { "name": "Checkpoint 2", "lat": 38.89515865840727, "lon": -105.06219223059325, "radius": 20 },
+        { "name": "Checkpoint 3", "lat": 38.883980587883606, "lon": -105.071451848773, "radius": 20 },
+        { "name": "Checkpoint 4", "lat": 38.8723962141441, "lon": -105.07121912808995, "radius": 20 },
+        { "name": "Checkpoint 5", "lat": 38.86712274047522, "lon": -105.06332374630223, "radius": 20 },
+        { "name": "Checkpoint 6", "lat": 38.85727792859461, "lon": -105.06398447153522, "radius": 20 },
+        { "name": "Checkpoint 7", "lat": 38.846022659324255, "lon": -105.05211508575692, "radius": 20 },
+        { "name": "Finish", "lat": 38.83993, "lon": -105.044, "radius": 20 }
+      ]
     }
   ]
 }

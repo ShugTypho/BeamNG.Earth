@@ -7,8 +7,8 @@
 -- long-wavelength (fast-corner) modes, so 200 sweeps left sweepers glued to the centerline.
 local M = {}
 
-M.STEP_M = 8.0
-M.MAX_STATIONS = 100
+M.STEP_M = 5.0
+M.MAX_STATIONS = 140
 M.DEFAULT_CAR_WIDTH = 2.0
 M.DEFAULT_MARGIN = 0.25
 M.MARGIN_MIN = 0.00
@@ -16,7 +16,9 @@ M.MARGIN_MAX = 1.50
 M.ITERATIONS = 40      -- max active-set passes (typically converges in 3-8)
 M.POLISH_SWEEPS = 20   -- projected Gauss-Seidel sweeps after the exact solve (KKT clean-up)
 M.RIDGE = 1e-4         -- tiny Tikhonov term: fixes the heading null-space of a free far end
-M.SHORTEST_PATH_W = 0.12 -- shortest-path blend weight for hairpin minimum-time candidate
+M.SHORTEST_PATH_W = 0.12 -- shortest-path blend weight for medium hairpin minimum-time candidate
+M.HAIRPIN_SP_W = 3.0     -- strong shortest-path weight tested only when a tight hairpin (|k0| > 0.045, R < 22 m) is present
+M.HAIRPIN_K_MIN = 0.045  -- curvature threshold (1/m) to enable the tight-hairpin inside-apex candidate
 M.LATE_APEX_M = 6.0      -- late-apex forward shift (m) tested by the QSS lap-time selector
 M.QSS_LAT = 11.0         -- quasi-steady-state lateral grip (m/s^2)
 M.QSS_BRK = 10.5         -- braking deceleration (m/s^2)
@@ -184,9 +186,11 @@ local function resample(pts, cum, total, stepM, maxStations)
 end
 
 -- Normal equations A*alpha = b (A symmetric pentadiagonal: diag d0, 1st/2nd super-diagonals d1/d2) of
--- min sum_{j=2..n-1} r_j^2 + ridge*|alpha|^2 + spW * shortestPath(alpha),
+-- min sum_{j=2..n-1} r_j^2 + ridge*|alpha|^2 + sum w_j * shortestPath_j(alpha),
 -- r_j = h^2*k0_j + alpha_{j-1} + c_j*alpha_j + alpha_{j+1}. alpha_n only enters r_{n-1}: free far end.
-local function assemble(k0, c, h2, n, ridge, spW)
+-- `hpW` adds a local shortest-path weight ONLY on tight hairpin stations (|k0[j]| > hpK) so hairpins
+-- hug the inside apex while sweepers and 90-deg corners in the same 450 m window stay pure min-curvature.
+local function assemble(k0, c, h2, n, ridge, spW, hpW, hpK)
   local d0, d1, d2, b = {}, {}, {}, {}
   for i = 1, n do d0[i], d1[i], d2[i], b[i] = ridge, 0, 0, 0 end
   for j = 2, n - 1 do
@@ -202,15 +206,26 @@ local function assemble(k0, c, h2, n, ridge, spW)
     b[j] = b[j] - cj * kj
     b[j + 1] = b[j + 1] - kj
   end
-  if spW and spW > 0 then
-    -- Shortest-path regularizer: hugs inside of tight/long hairpins where pure min-curvature swings wide.
+  local baseW = spW or 0
+  local extraW = hpW or 0
+  local kMin = hpK or M.HAIRPIN_K_MIN
+  if baseW > 0 or extraW > 0 then
+    local w = {}
+    for j = 1, n do
+      w[j] = baseW + ((extraW > 0 and math.abs(k0[j]) > kMin) and extraW or 0)
+    end
     for j = 1, n - 1 do
-      d0[j] = d0[j] + spW
-      d0[j + 1] = d0[j + 1] + spW
-      d1[j] = d1[j] - spW
+      local wj = 0.5 * (w[j] + w[j + 1])
+      if wj > 0 then
+        d0[j] = d0[j] + wj
+        d0[j + 1] = d0[j + 1] + wj
+        d1[j] = d1[j] - wj
+      end
     end
     for j = 2, n - 1 do
-      b[j] = b[j] + spW * h2 * k0[j]
+      if w[j] > 0 then
+        b[j] = b[j] + w[j] * h2 * k0[j]
+      end
     end
   end
   return d0, d1, d2, b
@@ -479,11 +494,20 @@ function M.solve(rawIds, nodes, carPos, opts)
     -- within +/- halfCorr of the physical road centerline without wasting outside/inside room.
     local halfCorr = math.max(0, st[i].r - 0.5 * carWidth - margin)
     if st[i].nearJunc then halfCorr = halfCorr * juncScale end
+    -- On tight turns, the rear inner wheel off-tracks inward by ~L^2*|k0|/2 (~0.34 m at R=10 m)
+    -- and tight hairpins often have apex barriers; shrink ONLY the inside bound on sharp curves
+    -- (0 extra on sweepers and gentle bends with R > 25 m).
+    local absK = math.abs(k0[i])
+    local offTrack = math.min(0.8, 3.38 * absK)
+    local hairpinPad = absK > 0.04 and math.min(0.8, (absK - 0.04) * 10.0) or 0.0
+    local inHalfCorr = math.max(0, halfCorr - offTrack - hairpinPad)
+    local leftCorr = k0[i] < 0 and inHalfCorr or halfCorr
+    local rightCorr = k0[i] > 0 and inHalfCorr or halfCorr
     -- Cap offset below 0.7 / |k0| so adjacent shifted normals can never cross on sharp kinks.
-    local curvCap = 0.7 / math.max(math.abs(k0[i]), 1e-4)
+    local curvCap = 0.7 / math.max(absK, 1e-4)
     local baseOff = (st[i].x - st[i].linX) * nx[i] + (st[i].y - st[i].linY) * ny[i]
-    local lo = math.max(-curvCap, -halfCorr - baseOff)
-    local hi = math.min(curvCap, halfCorr - baseOff)
+    local lo = math.max(-curvCap, -leftCorr - baseOff)
+    local hi = math.min(curvCap, rightCorr - baseOff)
     if lo > hi then
       local mid = 0.5 * (lo + hi)
       lo, hi = mid, mid
@@ -535,14 +559,14 @@ function M.solve(rawIds, nodes, carPos, opts)
     local initPin = {}
     for i = 1, n do initPin[i] = alpha[i] end
 
-    local d0, d1, d2, bvec = assemble(k0, c, h2, n, ridge, 0)
+    local d0, d1, d2, bvec = assemble(k0, c, h2, n, ridge, 0, M.HAIRPIN_SP_W, M.HAIRPIN_K_MIN)
     if not solveBoxQP(d0, d1, d2, bvec, loBound, hiBound, alpha, firstFree, n, iterations, polish) then
       return nil
     end
 
-    -- Minimum-time selector: compare pure min-curvature against shortest-path blend (huge win on tight
-    -- hairpins where min-curvature swings wide) and late-apex forward shifts via QSS friction-circle time.
-    -- Require a 0.05 s margin to switch away from min-curvature so sweepers never jump between replans.
+    -- Minimum-time selector: compare min-curvature (+ local tight-hairpin inside-apex) against
+    -- shortest-path blend and late-apex forward shifts via QSS friction-circle time.
+    -- Require a 0.05 s margin to switch away from the base line so sweepers never jump between replans.
     if opts.minTime ~= false and n >= 6 then
       local entryV = opts.entrySpeed
       local prof = opts.qssProfile
@@ -556,7 +580,7 @@ function M.solve(rawIds, nodes, carPos, opts)
       end
       local alphaSP = {}
       for i = 1, n do alphaSP[i] = initPin[i] end
-      local s0, s1, s2, sb = assemble(k0, c, h2, n, ridge, M.SHORTEST_PATH_W)
+      local s0, s1, s2, sb = assemble(k0, c, h2, n, ridge, M.SHORTEST_PATH_W, M.HAIRPIN_SP_W, M.HAIRPIN_K_MIN)
       if solveBoxQP(s0, s1, s2, sb, loBound, hiBound, alphaSP, firstFree, n, iterations, polish) then
         local tSP = M.qssTime(st, nx, ny, alphaSP, entryV, prof)
         if tSP < bestT - switchMargin then
