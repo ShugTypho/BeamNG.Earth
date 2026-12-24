@@ -173,6 +173,10 @@ VERTEX_STEP = 4.0           # m between the plan's vertices (segments for the gr
                             # crest or a sag was a kink every 16 m, 'bumpy roads, worst uphill and at speed' on r/BeamNG,
                             # 2026-10-17: a San Francisco street's slope changed 4.4 % rms per 2 m, 1.2 % at 4 m;
                             # grading a 1 km block 0.06 -> 0.14 s)
+# A tight bend keeps every PROFILE_STEP sample as a vertex: at VERTEX_STEP a hairpin of R 10 m turns ~23 degrees per
+# segment, and the ground inside it (nearest segment, z linear along each) faceted and wobbled where the road climbs
+TIGHT_BEND_R_M = 40.0       # m: a point whose turn over a PROFILE_STEP either side is this tight or tighter ...
+TIGHT_BEND_PAD = 2          # ... and this many samples either side of it keep their vertices
 BUCKET = 32.0               # m, query-point buckets (grade_points' pairs: a point meets a segment where its bucket does)
 # grade_points by fine bins (earthfast grade_points_binned, gradebins.rs: each bin's points against the few segments
 # reaching it, without the GIL, no copies of the plan set's arrays per call): bit for bit the bucket walk's heights,
@@ -1507,6 +1511,22 @@ def dirt_bumps(xy, spec, n, ext=(0, 0), step=PROFILE_STEP, gain=None):
     return np.pad(out, ext)
 
 
+def tight_bend_rows(xy, step):
+    """(k,) bool: the samples of a line every `step` m that lie within TIGHT_BEND_PAD samples of a bend tighter than
+    TIGHT_BEND_R_M (the turn between its two neighbouring chords). Pure."""
+    p = np.asarray(xy, np.float64)[:, :2]
+    d = np.diff(p, axis=0)
+    cross = d[:-1, 0] * d[1:, 1] - d[:-1, 1] * d[1:, 0]
+    turn = np.abs(dnp.arctan2(cross, (d[:-1] * d[1:]).sum(1)))
+    tight = np.zeros(len(p), bool)
+    tight[1:-1] = turn * TIGHT_BEND_R_M > step * 1.0
+    out = tight.copy()
+    for k in range(1, TIGHT_BEND_PAD + 1):
+        out[k:] |= tight[:-k]
+        out[:-k] |= tight[k:]
+    return out
+
+
 def _plan(xy, z, spec, abut=(False, False), ext=(0, 0), step=PROFILE_STEP, bank_xy=None, bank_ext=None, banked=True,
           coarse=False, bank_abut=None, rough=None):
     """ext: (before, after), samples of z past the part's ends (plan_roads): smoothed with it, then dropped. step: m
@@ -1550,6 +1570,10 @@ def _plan(xy, z, spec, abut=(False, False), ext=(0, 0), step=PROFILE_STEP, bank_
         every4 = max(1, int(round(VERTEX_STEP / PROFILE_STEP)))
         keep = np.union1d(np.r_[np.arange(0, len(xy) - 1, every4), len(xy) - 1],
                           np.flatnonzero(np.abs(damage) > 1e-3))
+    if every > 1 and len(xy) > 2 and built:
+        tight = tight_bend_rows(xy, step)
+        if tight.any():
+            keep = np.union1d(keep, np.flatnonzero(tight))
     # Where a street-edge profile is known, grade its actual carriageway.
     # Legacy streets still allow enough flat ground for their urban width.
     width = max(spec.width, roadsmod.carriageway(spec.cls, spec.kind, True, None, spec.oneway)) \
