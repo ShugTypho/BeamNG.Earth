@@ -1933,3 +1933,14 @@ class ApproachPlansTest(unittest.TestCase):
         for q in beds:
             self.assertGreater(float(np.abs(q.xy[:, 1]).min()), 7.0)         # (none of it on the carriageway)
         self.assertIs([q for f, q in out if f == grading.RAIL_TAG + "b"][0], far)
+
+
+def test_tight_bend_rows_marks_a_hairpin_not_a_straight():
+    import numpy as np
+    import grading
+    t = np.linspace(0, np.pi, 40)
+    arc = np.c_[10 * np.cos(t), 10 * np.sin(t)]
+    arc = arc[np.r_[0, np.flatnonzero(np.hypot(*np.diff(arc, axis=0).T) > 0)]]
+    assert grading.tight_bend_rows(arc, 1.6).all()
+    line = np.c_[np.arange(30) * 2.0, np.zeros(30)]
+    assert not grading.tight_bend_rows(line, 2.0).any()

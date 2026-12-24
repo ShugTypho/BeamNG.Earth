@@ -2588,3 +2588,13 @@ class MergedSurfaceTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_parapets_keep_off_a_widened_hairpin_leg():
+    import numpy as np
+    import roads
+    line = np.c_[np.zeros(5), np.arange(5) * 5.0]
+    ex = np.array([0.0, 2.0, 2.0, 2.0, 0.0])
+    segs = roads._Segs({"a": (line, 3.0 + ex)})
+    pts = np.array([[4.5, 10.0], [5.5, 10.0], [4.5, 0.0], [3.3, 0.0]])
+    assert segs.near(pts, 0.0).tolist() == [True, False, True, True]
