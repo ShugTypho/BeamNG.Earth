@@ -571,11 +571,12 @@ def _across_deck_lanes(a, b, za, zb, lsegs):
     return bool(np.any(deep & ~owned))
 
 
-def _road_segments(roads):
+def _road_segments(roads, frame=None):
     """Ground carriageway segments (build_tile roads_out: (fid, spec, centreline (k, >= 2), ...)): start, unit,
-    length, half width."""
-    cols = {"a": [], "unit": [], "len": [], "half": []}
-    for item in roads or ():
+    length, half width, its road's index, arc length at its start and whether the road is a pass road. frame: the
+    tile's: a pass road's half width is as widened round its hairpins (roads.hairpin_extra, less HAIRPIN_SLACK_M)."""
+    cols = {"a": [], "unit": [], "len": [], "half": [], "road": [], "s": [], "mountain": []}
+    for n, item in enumerate(roads or ()):
         spec, line = item[1], np.asarray(item[2], np.float64)
         if spec is None or line.ndim != 2 or len(line) < 2:
             continue
@@ -584,13 +585,52 @@ def _road_segments(roads):
         keep = length > 1e-6
         if not keep.any():
             continue
+        half = np.full(len(a), float(spec.width) / 2.0)
+        mountain = bool(getattr(spec, "mountain", False))
+        if mountain and frame is not None:
+            import roads as roads_mod
+            ex = roads_mod.hairpin_extra(frame, spec, line[:, :2])
+            if ex is not None:
+                ex = np.maximum(np.asarray(ex, np.float64) - HAIRPIN_SLACK_M, 0.0)
+                half = half + np.maximum(ex[:-1], ex[1:])
         cols["a"].append(a[keep])
         cols["unit"].append(d[keep] / length[keep, None])
         cols["len"].append(length[keep])
-        cols["half"].append(np.full(int(keep.sum()), float(spec.width) / 2.0))
+        cols["half"].append(half[keep])
+        cols["road"].append(np.full(int(keep.sum()), n))
+        cols["s"].append((np.cumsum(length) - length)[keep])
+        cols["mountain"].append(np.full(int(keep.sum()), mountain))
     if not cols["a"]:
         return None
     return {key: np.concatenate(val) for key, val in cols.items()}
+
+
+HAIRPIN_SLACK_M = 0.15          # m a widened hairpin's edge is taken less wide (a rail beside its own road is not on it)
+OWN_ARC_M = 8.0                 # m along a rail's own road within which it is beside that road, not on another leg
+
+
+def _on_other_leg(a, b, rsegs, own=None, own_s=0.0):
+    """Whether a rail module (from a to b) stands on the lanes of a pass road's carriageway it does not follow: a
+    hairpin's other leg, which runs nearly parallel to a rail on the island between the legs (_across_road leaves
+    parallel segments out). own, own_s: the road index and arc length of the road the rail follows (_along_road): its
+    stretch within OWN_ARC_M is its own side. Pure."""
+    if rsegs is None or not rsegs["mountain"].any():
+        return False
+    a, b = np.asarray(a, np.float64), np.asarray(b, np.float64)
+    use = rsegs["mountain"].copy()
+    if own is not None:
+        use &= ~((rsegs["road"] == own) & (np.abs(rsegs["s"] + 0.5 * rsegs["len"] - own_s) < OWN_ARC_M))
+    if not use.any():
+        return False
+    sa, su, sl, sh = rsegs["a"][use], rsegs["unit"][use], rsegs["len"][use], rsegs["half"][use]
+    pts = a + np.linspace(0.0, 1.0, CROSS_SAMPLES)[:, None] * (b - a)
+    v = pts[:, None, :] - sa[None]
+    along = np.clip(np.sum(v * su[None], axis=2), 0.0, sl[None])
+    d = dnp.hypot(*(v - along[..., None] * su[None]).transpose(2, 0, 1))
+    return bool(np.any(d < sh[None] - OTHER_LEG_INSET_M))
+
+
+OTHER_LEG_INSET_M = 0.3         # m inside a pass road's edge a rail on its lanes must stand to be left out
 
 
 def _across_road(a, b, rsegs):
@@ -668,7 +708,8 @@ def _along_road(a, b, rsegs):
                 gap = (h1, sep - h2, d2[j])
     return {"dot": float(dots[k]), "lat": float(lateral[k]), "half": float(rsegs["half"][k]),
             "origin": np.asarray(rsegs["a"][k], np.float64), "unit": np.asarray(unit, np.float64),
-            "median": median, "gap": gap}
+            "median": median, "gap": gap, "road": int(rsegs["road"][k]),
+            "s": float(rsegs["s"][k] + np.clip(along[k], 0.0, rsegs["len"][k]))}
 
 
 def _shift_to_edge(a, b, road):
@@ -953,7 +994,7 @@ def _mapped_forest_rows(frame, infra_fn, exact, elev, decks=(), parapets=(), bri
     if infra_fn is None:
         return []
     segs = _deck_segments(decks)
-    rsegs = _road_segments(roads)
+    rsegs = _road_segments(roads, frame)
     ends = _deck_ends(decks)
     parapet_segments = _parapet_segments(parapets, decks)
     support_segments = [_parapet_segments([run], decks) for run in parapets] if bridge_rails else []
@@ -1113,6 +1154,10 @@ def _mapped_forest_rows(frame, infra_fn, exact, elev, decks=(), parapets=(), bri
                                                      rel["unit"])
                     if mode not in ("deck", "median") and _across_road(source_a, source_b, rsegs):
                         continue                               # across a road's lanes: no real rail stands there
+                    if mode == "ground" and _on_other_leg(source_a, source_b, rsegs,
+                                                          None if road is None else road["road"],
+                                                          0.0 if road is None else road["s"]):
+                        continue                               # on a pass road's other hairpin leg
                     # The span of a bridge is a deck, not a ground road, so a rail that cuts across it
                     # and follows no carriageway is never caught above. Where the bank is at the road's
                     # height that piece stands in the lane. A rail that does follow a road stays.

@@ -767,5 +767,16 @@ class BridgeCurbTest(unittest.TestCase):
 
 
 
+class OtherLegTest(unittest.TestCase):
+    def test_rail_on_other_hairpin_leg_is_dropped(self):
+        spec = unittest.mock.Mock(width=6.0, mountain=True)
+        # one road doubling back: legs 4 m apart (island between), the rail follows leg 0
+        line = np.array([[0.0, 0.0], [50.0, 0.0], [50.0, 4.0], [0.0, 4.0]])
+        rsegs = guardrails._road_segments([(1, spec, line)])
+        own_s = 25.0
+        self.assertFalse(guardrails._on_other_leg((10, -3.5), (14, -3.5), rsegs, 0, own_s - 15))
+        self.assertTrue(guardrails._on_other_leg((10, 2.0), (14, 2.0), rsegs, 0, 12.0))
+
+
 if __name__ == "__main__":
     unittest.main()
