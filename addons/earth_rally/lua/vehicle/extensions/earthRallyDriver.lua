@@ -123,10 +123,70 @@ local function rebuildSpeeds()
   local topV = math.max(5.0, math.min(params.speedCap or 200.0, 80.0))
   local top2 = topV * topV
 
+  -- Extract and denoise 3D elevation z to guard against single-station DEM/OSM spikes.
+  -- 3-point median eliminates single-station spikes while preserving constant grades exactly,
+  -- followed by light [0.25, 0.5, 0.25] smoothing for multi-point DEM ripple.
+  local zRaw = {}
+  for i = 1, n do
+    local zi = path[i].z
+    if type(zi) == 'number' and zi == zi then
+      zRaw[i] = zi
+    else
+      zRaw[i] = i > 1 and zRaw[i - 1] or 0.0
+    end
+  end
+
+  local zMed = {}
+  zMed[1] = zRaw[1]
+  zMed[n] = zRaw[n]
+  for i = 2, n - 1 do
+    local a, b, c = zRaw[i - 1], zRaw[i], zRaw[i + 1]
+    if a > b then a, b = b, a end
+    if b > c then b, c = c, b end
+    if a > b then a, b = b, a end
+    zMed[i] = b
+  end
+
+  local zSmooth = {}
+  zSmooth[1] = zMed[1]
+  zSmooth[n] = zMed[n]
+  for i = 2, n - 1 do
+    zSmooth[i] = 0.25 * zMed[i - 1] + 0.5 * zMed[i] + 0.25 * zMed[i + 1]
+  end
+
+  -- Per-segment sin(grade): negative downhill, positive uphill, 0 on flat or degenerate/bogus jumps.
+  local sinTheta = {}
+  for i = 1, n - 1 do
+    local ds = path[i + 1].s - path[i].s
+    local dz = zSmooth[i + 1] - zSmooth[i]
+    if ds < 0.5 or math.abs(dz) > ds then
+      sinTheta[i] = 0.0
+    else
+      sinTheta[i] = clamp(dz / math.sqrt(ds * ds + dz * dz), -0.30, 0.30)
+    end
+  end
+
   local v2 = {}
   for i = 1, n do
     local ak = math.abs(path[i].k or 0)
-    v2[i] = ak > 1e-5 and math.min(top2, aLat / ak) or top2
+    if ak > 1e-5 then
+      local aLatEff = aLat
+      -- Gentle crest normal-load reduction in corners only (0 on flat, constant grades, or straights).
+      if i > 1 and i < n then
+        local dsAvg = 0.5 * ((path[i].s - path[i - 1].s) + (path[i + 1].s - path[i].s))
+        if dsAvg >= 0.5 then
+          local kVert = (sinTheta[i - 1] - sinTheta[i]) / dsAvg
+          if kVert > 0.002 then
+            local v2Nom = math.min(top2, aLat / ak)
+            local unload = clamp(v2Nom * kVert / G, 0.0, 0.30)
+            aLatEff = aLat * (1.0 - 0.5 * unload)
+          end
+        end
+      end
+      v2[i] = math.min(top2, aLatEff / ak)
+    else
+      v2[i] = top2
+    end
   end
 
   local function gripLeft(i, w2)
@@ -135,16 +195,31 @@ local function rebuildSpeeds()
   end
 
   -- Backward braking pass (far end keeps its corner-limited speed, never brakes to 0 on rolling windows).
+  -- Downhill (sinTheta < 0) reduces net braking decel by |G * sinTheta|; uphill gets a modest capped bonus.
   for i = n - 1, 1, -1 do
     local ds = math.max(0.1, path[i + 1].s - path[i].s)
-    local b = aBrk * gripLeft(i + 1, v2[i + 1])
+    local bBase = aBrk * gripLeft(i + 1, v2[i + 1])
+    local sGrade = sinTheta[i]
+    local b = bBase
+    if sGrade < 0.0 then
+      b = math.max(math.min(1.0, bBase * 0.5), bBase + G * sGrade)
+    elseif sGrade > 0.0 then
+      b = bBase + 0.5 * G * sGrade
+    end
     v2[i] = math.min(v2[i], v2[i + 1] + 2.0 * ds * b)
   end
 
-  -- Forward acceleration pass inside friction circle.
+  -- Forward acceleration pass inside friction circle, accounting for road grade.
   for i = 1, n - 1 do
     local ds = math.max(0.1, path[i + 1].s - path[i].s)
-    local a = aAcc * math.max(0.05, 1.0 - v2[i] / top2) * gripLeft(i, v2[i])
+    local aBase = aAcc * math.max(0.05, 1.0 - v2[i] / top2) * gripLeft(i, v2[i])
+    local sGrade = sinTheta[i]
+    local a = aBase
+    if sGrade > 0.0 then
+      a = math.max(math.min(0.5, aBase), aBase - G * sGrade)
+    elseif sGrade < 0.0 then
+      a = aBase - G * sGrade
+    end
     v2[i + 1] = math.min(v2[i + 1], v2[i] + 2.0 * ds * a)
   end
 
@@ -438,11 +513,16 @@ function M.updateGFX(dt)
   if params.speedCap and params.speedCap < vTarget then vTarget = params.speedCap end
 
   -- Planned deceleration feedforward along the speed profile (scaled to ~14 m/s^2 full-pedal brake,
-  -- capped at 0.65 so it trail-brakes smoothly instead of slamming 100% brake on turn-in).
+  -- capped at 0.65 so it trail-brakes smoothly instead of slamming 100% brake on turn-in),
+  -- plus downhill gravity feedforward from vehicle pitch (dir.z = sin(pitch) < 0 when nose-down).
   local aPlan = (vTarget * vTarget - vHere * vHere) / (2.0 * spdLead)
   local brakeFF = aPlan < -1.0 and clamp(-aPlan / 14.0, 0.0, 0.65) or 0.0
-
   local dv = vTarget - vFwd
+  local pitchSin = clamp(dir.z or 0.0, -0.30, 0.30)
+  if pitchSin < -0.02 and (brakeFF > 0.0 or dv < 0.1) then
+    brakeFF = clamp(brakeFF + (-G * pitchSin / 14.0), 0.0, 0.75)
+  end
+
   local throttle, brake, pbrake = 0.0, 0.0, 0.0
   if vTarget < 0.3 and vFwd < 0.5 then
     brake, pbrake = 0.6, 1.0

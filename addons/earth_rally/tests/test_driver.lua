@@ -54,7 +54,11 @@ _G.obj = {
   getFrontPosition = function()
     return makeVec3(car.x + math.sin(car.heading) * (car.L * 0.5), car.y + math.cos(car.heading) * (car.L * 0.5), 0)
   end,
-  getDirectionVector = function() return makeVec3(math.sin(car.heading), math.cos(car.heading), 0) end,
+  getDirectionVector = function()
+    local s = car.sinTheta or 0
+    local c = math.sqrt(math.max(0, 1 - s * s))
+    return makeVec3(math.sin(car.heading) * c, math.cos(car.heading) * c, s)
+  end,
   getDirectionVectorUp = function() return makeVec3(0, 0, 1) end,
   getVelocity = function() return makeVec3(math.sin(car.heading) * car.v, math.cos(car.heading) * car.v, 0) end,
   getYawAngularVelocity = function() return car.yawRate end, -- positive = right/CW
@@ -67,11 +71,12 @@ _G.obj = {
 
 local driver = require('earthRallyDriver')
 
-local function stepCar(dt)
+local function stepCar(dt, sinTheta, gripScale)
   local g = 9.81
-  local maxAccel = car.mu * g
+  local maxAccel = car.mu * g * (gripScale or 1.0)
+  local grade = sinTheta or car.sinTheta or 0
   local delta = lastCmd.steering * car.maxSteer
-  local aLong = lastCmd.throttle * 6.0 - lastCmd.brake * maxAccel * 0.95 - lastCmd.parkingbrake * 4.0
+  local aLong = lastCmd.throttle * 6.0 - lastCmd.brake * maxAccel * 0.95 - lastCmd.parkingbrake * 4.0 - g * grade
   car.v = math.max(0, car.v + aLong * dt)
   local wantYaw = (car.v / car.L) * math.tan(delta)
   local maxYaw = car.v > 0.5 and (maxAccel / car.v) or 2.0
@@ -99,6 +104,21 @@ local function makeArcPath(R, straightIn, straightOut, step)
   return flat, pts
 end
 
+local function distToPolyline(px, py, pts)
+  local best = math.huge
+  for i = 1, #pts - 1 do
+    local ax, ay = pts[i][1], pts[i][2]
+    local bx, by = pts[i + 1][1], pts[i + 1][2]
+    local abx, aby = bx - ax, by - ay
+    local l2 = abx * abx + aby * aby
+    local t = l2 > 1e-9 and math.max(0, math.min(1, ((px - ax) * abx + (py - ay) * aby) / l2)) or 0
+    local dx, dy = px - (ax + t * abx), py - (ay + t * aby)
+    local d = math.sqrt(dx * dx + dy * dy)
+    if d < best then best = d end
+  end
+  return best
+end
+
 -- 1. R60 90-deg corner stays well inside 3.5 m road half-width and restores gearbox on deactivate.
 driver.onExtensionLoaded()
 driver.setParams({ aggression = 1.0, frictionMult = 1.0, speedCap = 60, avoidCars = true })
@@ -108,18 +128,15 @@ driver.setActive(true)
 check(_G.electrics.values.gearboxMode == 'arcade', 'switches gearbox to arcade')
 driver.setPath(flat60)
 local maxErr = 0
-for _ = 1, 800 do
+for step = 1, 800 do
+  if step % 20 == 0 then driver.heartbeat() end
   driver.updateGFX(0.02)
   stepCar(0.02)
-  local best = math.huge
-  for _, p in ipairs(pts60) do
-    local d = math.sqrt((car.x - p[1]) ^ 2 + (car.y - p[2]) ^ 2)
-    if d < best then best = d end
-  end
-  if best > maxErr then maxErr = best end
+  local d = distToPolyline(car.x, car.y, pts60)
+  if d > maxErr then maxErr = d end
   if car.x > 140 then break end
 end
-check(maxErr < 4.5, string.format('R60 corner stays controlled in bicycle harness (got %.2f m)', maxErr))
+check(maxErr < 2.0, string.format('R60 corner stays within 2.0 m of path (got %.2f m)', maxErr))
 driver.setActive(false)
 check(_G.electrics.values.gearboxMode == 'realistic', 'restores realistic gearbox on deactivate')
 
@@ -129,18 +146,15 @@ car = { x = 0, y = 0, heading = 0, v = 20, yawRate = 0, mu = 0.15, L = 2.6, maxS
 driver.setActive(true)
 driver.setPath(flat60Long)
 local lowErr = 0
-for _ = 1, 1400 do
+for step = 1, 1400 do
+  if step % 20 == 0 then driver.heartbeat() end
   driver.updateGFX(0.02)
   stepCar(0.02)
-  local best = math.huge
-  for _, p in ipairs(pts60Long) do
-    local d = math.sqrt((car.x - p[1]) ^ 2 + (car.y - p[2]) ^ 2)
-    if d < best then best = d end
-  end
-  if best > lowErr then lowErr = best end
+  local d = distToPolyline(car.x, car.y, pts60Long)
+  if d > lowErr then lowErr = d end
   if car.y > 220 and car.x > 40 then break end
 end
-check(lowErr < 6.0, string.format('low-grip mu=0.15 stays controlled (got %.2f m)', lowErr))
+check(lowErr < 3.5, string.format('low-grip mu=0.15 stays controlled (got %.2f m)', lowErr))
 
 -- 3a. Stationary car on narrow straight: brakes to a full stop before collision.
 local straight = {}
@@ -207,6 +221,83 @@ check(lastCmd.throttle > 0.75 and lastCmd.throttle < 0.85, string.format('Easy (
 driver.setParams({ aggression = 1.00, speedCap = 60 })
 driver.updateGFX(0.02)
 check(lastCmd.throttle >= 0.99, string.format('Pro (1.00) allows full throttle (got %.2f)', lastCmd.throttle))
+
+-- 7. Steep 12% downhill into a tight R=25 hairpin:
+--    Without 3D slope awareness (flat z=0), the car overshoots; with 3D z slope-aware braking, it stays < 2.0 m.
+local function makeHairpinPath(R, straightIn, straightOut, step, grade)
+  local flat = {}
+  local pts = {}
+  local s = 0
+  local function pushPt(x, y, k)
+    if #pts > 0 then
+      local p = pts[#pts]
+      s = s + math.sqrt((x - p[1]) ^ 2 + (y - p[2]) ^ 2)
+    end
+    local z = (grade or 0) * s
+    pts[#pts + 1] = { x, y, k, z }
+  end
+  for y = 0, straightIn, step do pushPt(0, y, 0) end
+  local arcLen = R * math.pi
+  local nArc = math.max(8, math.floor(arcLen / step + 0.5))
+  for i = 1, nArc do
+    local a = i * math.pi / nArc
+    pushPt(R - R * math.cos(a), straightIn + R * math.sin(a), 1 / R)
+  end
+  for d = step, straightOut, step do pushPt(2 * R, straightIn - d, 0) end
+  for _, p in ipairs(pts) do
+    flat[#flat + 1] = p[1]; flat[#flat + 1] = p[2]; flat[#flat + 1] = p[4]
+    flat[#flat + 1] = p[3]; flat[#flat + 1] = 3.5; flat[#flat + 1] = 3.5
+  end
+  return flat, pts
+end
+
+local function runDownhillHairpin(pathGrade, carPitchSin)
+  local flatHP, ptsHP = makeHairpinPath(25, 220, 100, 6, pathGrade)
+  driver.setParams({ aggression = 1.0, speedCap = 60, avoidCars = false })
+  car = { x = 0, y = 0, heading = 0, v = 35, yawRate = 0, mu = 1.0, L = 2.6, maxSteer = 0.56, sinTheta = carPitchSin }
+  driver.setPath(flatHP)
+  local maxErr = 0
+  local firstBrakeY = nil
+  for step = 1, 1200 do
+    if step % 20 == 0 then driver.heartbeat() end
+    driver.updateGFX(0.02)
+    if not firstBrakeY and lastCmd.brake > 0.1 then firstBrakeY = car.y end
+    stepCar(0.02, -0.12, 0.74) -- real 12% downhill gravity & realistic whole-car grip (~0.74 g vs BASE_GRIP=0.70)
+    local d = distToPolyline(car.x, car.y, ptsHP)
+    if d > maxErr then maxErr = d end
+    if car.x > 40 and car.y < 180 then break end
+  end
+  return maxErr, firstBrakeY or 999
+end
+
+local errFlat, brakeYFlat = runDownhillHairpin(0.0, 0.0)
+local err3D, brakeY3D = runDownhillHairpin(-0.12, -0.12)
+check(errFlat > 2.0, string.format('12%% downhill R25 hairpin WITHOUT slope awareness overshoots > 2.0 m (got %.2f m)', errFlat))
+check(err3D < 2.0, string.format('12%% downhill R25 hairpin WITH 3D slope-aware braking stays < 2.0 m (got %.2f m)', err3D))
+check(brakeY3D < brakeYFlat - 5.0, string.format('3D slope-aware braking starts earlier (3D y=%.1f m vs flat y=%.1f m)', brakeY3D, brakeYFlat))
+
+-- 8. Noisy-Z guard: a single 3 m DEM spike on a flat straight must NOT trigger false emergency braking.
+local noisyStraight = {}
+for y = 0, 200, 8 do
+  local z = (y == 80) and 3.0 or 0.0
+  noisyStraight[#noisyStraight + 1] = 0; noisyStraight[#noisyStraight + 1] = y; noisyStraight[#noisyStraight + 1] = z
+  noisyStraight[#noisyStraight + 1] = 0; noisyStraight[#noisyStraight + 1] = 3.5; noisyStraight[#noisyStraight + 1] = 3.5
+end
+driver.setParams({ aggression = 1.0, speedCap = 60, avoidCars = false })
+car = { x = 0, y = 0, heading = 0, v = 35, yawRate = 0, mu = 1.0, L = 2.6, maxSteer = 0.56, sinTheta = 0 }
+driver.setPath(noisyStraight)
+local spikeMaxBrake = 0
+local spikeMinV = car.v
+for step = 1, 200 do
+  if step % 20 == 0 then driver.heartbeat() end
+  driver.updateGFX(0.02)
+  if lastCmd.brake > spikeMaxBrake then spikeMaxBrake = lastCmd.brake end
+  stepCar(0.02)
+  if car.v < spikeMinV then spikeMinV = car.v end
+  if car.y > 160 then break end
+end
+check(spikeMaxBrake < 0.01 and spikeMinV >= 34.5,
+  string.format('single 3 m DEM spike on flat straight triggers no false braking (maxBrake=%.3f, minV=%.2f)', spikeMaxBrake, spikeMinV))
 
 driver.setActive(false)
 print(string.format('earth rally driver: %d passed, %d failed', passed, failed))
