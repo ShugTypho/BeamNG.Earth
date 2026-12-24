@@ -13047,7 +13047,9 @@ class _Segs:
         f64 = np.float64
         self.a = np.concatenate([ln[:-1, :2] for _f, ln, _h in rows]) if rows else np.zeros((0, 2), f64)
         self.b = np.concatenate([ln[1:, :2] for _f, ln, _h in rows]) if rows else np.zeros((0, 2), f64)
-        self.h = np.concatenate([np.full(len(ln) - 1, h, f64) for _f, ln, h in rows]) if rows else np.zeros(0, f64)
+        # (a half width per point of its line: each segment takes the wider of its two ends)
+        self.h = np.concatenate([np.maximum(h[:-1], h[1:]) if np.ndim(h) else np.full(len(ln) - 1, h, f64)
+                                 for _f, ln, h in rows]) if rows else np.zeros(0, f64)
         self.road = np.concatenate([np.full(len(ln) - 1, n) for n, (_f, ln, _h) in enumerate(rows)]) if rows else \
             np.zeros(0, np.int64)
         self.fids = [f for f, _ln, _h in rows]
@@ -13122,19 +13124,22 @@ PARAPET_H = 0.6
 PARAPET_W = 0.45
 PARAPET_OFF_M = 0.2
 PARAPET_ROAD_GAP_M = 2.0
+PARAPET_HX_SLACK_M = 0.15       # m a widened hairpin's carriageway is taken less wide in the parapets' tests
 NO_PARAPET_CLASSES = {"motorway", "motorway_link", "trunk", "trunk_link", "service", "track"}
 CLIFF_MIN_CUT_M = 6.0   # a rural cut this deep: rock faces (cliff_rows), when CLIFF_WALLS_ON; else a dry-stone wall
 CLIFF_WALLS_ON = os.environ.get("BNE_CLIFF_WALLS", "off") == "on"
 
 
-def _parapets(xy, z, out_n, rh, inside, steps, gs, others, own, decks, drop_m=None, probe_m=None):
+def _parapets(xy, z, out_n, rh, inside, steps, gs, others, own, decks, drop_m=None, probe_m=None, hx=None):
     """The stone parapets along one side of a road (see PARAPET_*): wall dicts as retaining_walls' (roadmesh draws them
-    with a back face). gs: the graded ground at steps (m off the centre line) per point. Pure but for decks."""
+    with a back face). gs: the graded ground at steps (m off the centre line) per point. hx: the pass road's
+    widening there (hairpin_extra): the wall stands that much further out, and every test is made there, against the
+    carriageways as drawn (a hairpin's other leg is as widened). Pure but for decks."""
     near = np.flatnonzero((steps >= rh + 0.5) & (steps <= rh + (PARAPET_PROBE_M if probe_m is None else probe_m)))
     if not len(near):
         return []
     drop = (z[:, None] - gs[:, near]).max(axis=1) > (PARAPET_DROP_M if drop_m is None else drop_m)
-    base = xy + out_n * (rh + PARAPET_OFF_M)
+    base = xy + out_n * (rh + PARAPET_OFF_M + (0.0 if hx is None else hx[:, None]))
     ok = drop & inside & ~_under_decks(base, z, decks) & ~_on_carriageways(base, others, 0.0)
     # not across a road joining it (its junctions), nor where another road runs beside
     if ok.any():
@@ -13530,6 +13535,16 @@ def retaining_walls(frame, roads, elev, exact, decks=()):
     out, k = [], 0
     others = {fid: (np.asarray(pts, np.float64)[:, :2], spec.width / 2) for fid, spec, pts, _ in roads if len(pts) >= 2}
     others = _Segs(others)          # (one table for all the carriageway tests below)
+    # (the parapets' own table: a pass road's carriageway as drawn, widened round its hairpins, a little less so its own
+    # line beside it is not hit)
+    wide = {}
+    for fid, spec, pts, _ in roads:
+        if len(pts) < 2:
+            continue
+        line = np.asarray(pts, np.float64)[:, :2]
+        ex = hairpin_extra(frame, spec, line) if spec.kind in BUILT else None
+        wide[fid] = (line, spec.width / 2 + (0.0 if ex is None else np.maximum(ex - PARAPET_HX_SLACK_M, 0.0)))
+    wide = _Segs(wide)
     bend_of = {}
     for (xy, z, out_n, core, inside, rh, steps, concrete, fid, rural, parapets, max_h, mountain, hx, verge), (gg, need) in \
             zip(info, probes):
@@ -13574,12 +13589,8 @@ def retaining_walls(frame, roads, elev, exact, decks=()):
             ground_at = lambda d, idx: np.array([dnp.interp(d[n], np.r_[steps, pd], np.r_[gs[m], gg[m]])  # noqa: E731
                                                  for n, m in enumerate(idx)])
         if parapets is not None and need:
-            par = _parapets(xy, z, out_n, rh, inside, steps, gs, others, fid, decks, *parapets)
-            if hx is not None:          # (round a widened hairpin: at its edge there, hairpin_extra)
-                for w_ in par:
-                    a_, b_ = w_["at"]
-                    w_["base"] = w_["base"] + out_n[a_:b_] * hx[a_:b_, None]
-            out.extend(par)
+            # (round a widened hairpin: at its edge there, hairpin_extra)
+            out.extend(_parapets(xy, z, out_n, rh, inside, steps, gs, wide, fid, decks, *parapets, hx=hx))
         # (under a bridge deck: up to its underside, the wall of the cutting the deck spans, the real abutment's; it
         # stood nowhere there, the ground beside the road bare under the deck, Assaku. None under a low deck.)
         if WALL_UNDER_DECK_ON:
