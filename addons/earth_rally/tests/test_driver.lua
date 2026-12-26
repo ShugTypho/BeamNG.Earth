@@ -63,7 +63,7 @@ _G.obj = {
   getVelocity = function() return makeVec3(math.sin(car.heading) * car.v, math.cos(car.heading) * car.v, 0) end,
   getYawAngularVelocity = function() return car.yawRate end, -- positive = right/CW
   getStaticFrictionCoef = function() return car.mu end,
-  getNodePosition = function(idx)
+  getNodePosition = function(_, idx)
     local d = idx == 1 and (car.L * 0.5) or (-car.L * 0.5)
     return makeVec3(math.sin(car.heading) * d, math.cos(car.heading) * d, 0)
   end,
@@ -298,6 +298,102 @@ for step = 1, 200 do
 end
 check(spikeMaxBrake < 0.01 and spikeMinV >= 34.5,
   string.format('single 3 m DEM spike on flat straight triggers no false braking (maxBrake=%.3f, minV=%.2f)', spikeMaxBrake, spikeMinV))
+
+-- 9. Static Stability Factor (SSF) rollover cap: tall SUV (T=1.6 m, hCG=1.25 m -> SSF=0.64 g) on sticky mu=1.5 tires
+--    must slow down well below tire-only speed on an R60 corner so it never rolls over.
+local origWheels = _G.wheels.wheels
+local origGetNode = _G.obj.getNodePosition
+_G.wheels.wheels = {
+  [0] = { node1 = 1, node2 = 2, radius = 0.35 }, -- FL
+  [1] = { node1 = 3, node2 = 4, radius = 0.35 }, -- FR
+  [2] = { node1 = 5, node2 = 6, radius = 0.35 }, -- RL
+  [3] = { node1 = 7, node2 = 8, radius = 0.35 }, -- RR
+}
+local suvNodes = {
+  [1] = makeVec3(-0.8,  1.3, 0.35), [2] = makeVec3(-0.8,  1.3, 0.35),
+  [3] = makeVec3( 0.8,  1.3, 0.35), [4] = makeVec3( 0.8,  1.3, 0.35),
+  [5] = makeVec3(-0.8, -1.3, 0.35), [6] = makeVec3(-0.8, -1.3, 0.35),
+  [7] = makeVec3( 0.8, -1.3, 0.35), [8] = makeVec3( 0.8, -1.3, 0.35),
+}
+_G.obj.getNodePosition = function(_, idx) return suvNodes[idx] end
+_G.obj.calcCenterOfGravityRel = function() return makeVec3(0, 0.1, 1.25) end -- hCG = 1.25 m
+driver.setActive(false)
+driver.setActive(true)
+driver.setParams({ aggression = 1.0, speedCap = 60, avoidCars = false })
+car = { x = 0, y = 0, heading = 0, v = 26, yawRate = 0, mu = 1.5, L = 2.6, maxSteer = 0.56, sinTheta = 0 }
+driver.setPath(flat60)
+local suvCornerV = 99
+for step = 1, 500 do
+  if step % 20 == 0 then driver.heartbeat() end
+  driver.updateGFX(0.02)
+  stepCar(0.02)
+  if car.y > 125 and car.v < suvCornerV then suvCornerV = car.v end
+  if car.x > 80 then break end
+end
+-- Without SSF, tire-only corner speed is sqrt(1.5*9.81*0.70*60) = 24.9 m/s; SSF=0.64g*0.80 -> ~17.4 m/s.
+check(suvCornerV < 19.5, string.format('tall SUV SSF rollover cap slows R60 corner below 19.5 m/s (got %.2f m/s)', suvCornerV))
+
+-- 10. Online MAX_STEER_RAD calibration: a tight-lock race rack (0.35 rad) adapts from 0.56 -> ~0.35 rad,
+--     commanding a higher normalized steering input for the same curve.
+_G.obj.calcCenterOfGravityRel = function() return makeVec3(0, 0, 0.45) end -- low sports car (SSF=1.78 g)
+_G.input.steering = 0.50
+_G.obj.nodeVecPlanarCosRightForward = function() return math.cos(0.175) end -- 0.175 rad at u=0.50 -> 0.35 rad lock
+driver.setActive(false)
+driver.setActive(true)
+local flat35 = makeArcPath(35, 20, 40, 5)
+car = { x = 0, y = 25, heading = 0, v = 12, yawRate = 0, mu = 1.5, L = 2.6, maxSteer = 0.35, sinTheta = 0 }
+driver.setPath(flat35)
+driver.updateGFX(0.02)
+local steerBefore = lastCmd.steering
+for _ = 1, 40 do driver.updateGFX(0.02) end -- let EMA converge toward 0.35 rad
+local steerAfter = lastCmd.steering
+check(steerAfter > steerBefore * 1.25,
+  string.format('tight 0.35 rad race rack adapts maxSteerRad and increases steerCmd (%.3f -> %.3f)', steerBefore, steerAfter))
+
+-- 11. Online aero downforce (calcTotalAeroForces): high-downforce car learns C_L/m and carries faster R120 sweeper speed.
+_G.v = { data = { nodes = { { nodeWeight = 1000 } } } }
+_G.obj.nodeVecPlanarCosRightForward = nil
+_G.obj.calcTotalAeroForces = function() return makeVec3(0, 0, -2.0 * car.v * car.v) end -- C_L/m = 0.002 (1800 N at 30 m/s)
+local flat120 = makeArcPath(120, 80, 120, 8)
+-- Baseline without aero
+driver.setActive(false)
+driver.setActive(true)
+car = { x = 0, y = 0, heading = 0, v = 35, yawRate = 0, mu = 1.2, L = 2.6, maxSteer = 0.56, sinTheta = 0 }
+_G.obj.calcTotalAeroForces = function() return makeVec3(0, 0, 0) end
+driver.setPath(flat120)
+local noAeroMinV = 99
+for step = 1, 450 do
+  if step % 20 == 0 then driver.heartbeat() end
+  driver.updateGFX(0.02)
+  stepCar(0.02)
+  if car.y > 90 and car.v < noAeroMinV then noAeroMinV = car.v end
+  if car.x > 80 then break end
+end
+-- Now with aero downforce learned on the straight then applied on replan
+driver.setActive(false)
+driver.setActive(true)
+car = { x = 0, y = 0, heading = 0, v = 35, yawRate = 0, mu = 1.2, L = 2.6, maxSteer = 0.56, sinTheta = 0 }
+_G.obj.calcTotalAeroForces = function() return makeVec3(0, 0, -2.0 * car.v * car.v) end
+driver.setPath(flat120)
+for _ = 1, 50 do driver.updateGFX(0.02) end -- learn C_L/m at 35 m/s
+driver.setPath(flat120) -- replan uses learned aeroDownCoef
+local aeroMinV = 99
+for step = 1, 450 do
+  if step % 20 == 0 then driver.heartbeat() end
+  driver.updateGFX(0.02)
+  stepCar(0.02)
+  if car.y > 90 and car.v < aeroMinV then aeroMinV = car.v end
+  if car.x > 80 then break end
+end
+check(aeroMinV > noAeroMinV + 2.0,
+  string.format('aero downforce raises R120 sweeper speed (noAero=%.2f -> aero=%.2f m/s)', noAeroMinV, aeroMinV))
+
+-- Restore mocks
+_G.wheels.wheels = origWheels
+_G.obj.getNodePosition = origGetNode
+_G.obj.calcCenterOfGravityRel = nil
+_G.obj.calcTotalAeroForces = nil
+_G.v = nil
 
 driver.setActive(false)
 print(string.format('earth rally driver: %d passed, %d failed', passed, failed))

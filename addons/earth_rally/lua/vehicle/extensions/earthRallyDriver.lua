@@ -13,11 +13,12 @@ local BASE_GRIP = 0.70         -- BeamNG obj:getStaticFrictionCoef() is raw cont
 local SKILL_MIN = 0.60         -- lowest Custom AI difficulty multiplier (Easy)
 local SKILL_MAX = 1.00         -- highest Custom AI difficulty multiplier (Pro; no Alien until headroom proven)
 local THROTTLE_CAP_MIN = 0.75  -- pedal throttle ceiling at SKILL_MIN (scales linearly to 1.0 at SKILL_MAX)
-local MAX_STEER_RAD = 0.56     -- approximate front-wheel lock angle (rad, ~32 deg)
+local MAX_STEER_RAD = 0.56     -- default front-wheel lock angle (rad, ~32 deg; refined online via nodeVecPlanarCosRightForward)
 local STEER_RATE_LIMIT = 4.5   -- normalized steer units / sec (prevents high-speed chatter)
 local K_CTE = 2.4              -- Stanley cross-track gain
 local V_SOFT = 6.0             -- Stanley low-speed softening (m/s)
-local K_US = 0.0012            -- understeer gradient compensation (rad / (m/s^2))
+local K_US = 0.0012            -- default understeer gradient compensation (rad / (m/s^2); refined from wF at spawn)
+local SSF_SAFETY = 0.80        -- keep lateral accel <= 80% of Static Stability Factor T/(2*hCG) to prevent tall-vehicle rollovers
 local K_YAW = 0.14             -- yaw-rate damping gain (rad / (rad/s))
 local K_BETA = 0.30            -- excess body slip-angle countersteer gain (only past deadzone)
 local BETA_DEADZONE = math.rad(2.5) -- ignore small cornering slip <= 2.5 deg; catch oversteer early
@@ -38,6 +39,12 @@ local telemetryTimer = 0.0
 local savedGearboxMode = nil
 local wheelBase = 2.6
 local wheelBaseMeasured = false
+local frontWheels = {}
+local rolloverALat = nil       -- optional lateral accel cap (m/s^2) from SSF = T/(2*hCG)
+local kUs = K_US               -- understeer gradient (rad / (m/s^2)), initialized from spawn weight distribution
+local maxSteerRad = MAX_STEER_RAD -- live-calibrated front-wheel lock angle (rad)
+local vehicleMass = nil        -- total spawn mass (kg) from v.data.nodes
+local aeroDownCoef = 0.0       -- learned C_L / m (1/m): aero downforce accel = aeroDownCoef * v^2
 local muLogged = false
 local lastMu = 1.0
 local lastSteer = 0.0
@@ -74,33 +81,151 @@ local function driveCar(steering, throttle, brake, pbrake)
   input.event('parkingbrake', pbrake or 0, 'FILTER_AI', nil, nil, nil, 'ai')
 end
 
-local function measureWheelBase()
+local function measureVehicleGeometry()
   wheelBaseMeasured = true
+  frontWheels = {}
+  rolloverALat = nil
+  kUs = K_US
+  vehicleMass = nil
+
+  -- Sum spawn mass from JBeam node table (matches BeamNG input.lua / esc.lua).
+  local vd = rawget(_G, 'v')
+  if vd and vd.data and type(vd.data.nodes) == 'table' then
+    local mSum = 0.0
+    for _, nd in pairs(vd.data.nodes) do
+      if type(nd) == 'table' and type(nd.nodeWeight) == 'number' and nd.nodeWeight > 0 then
+        mSum = mSum + nd.nodeWeight
+      end
+    end
+    if mSum > 200.0 then vehicleMass = mSum end
+  end
+
   if not (wheels and wheels.wheels and obj and obj.getNodePosition and obj.getDirectionVector) then
     return
   end
   local dir = obj:getDirectionVector()
+  local up = obj.getDirectionVectorUp and obj:getDirectionVectorUp() or vec3(0, 0, 1)
   if not dir then return end
+  -- Rightward unit vector in vehicle plane (dir x up).
+  local rx = dir.y * up.z - dir.z * up.y
+  local ry = dir.z * up.x - dir.x * up.z
+  local rz = dir.x * up.y - dir.y * up.x
+  local rLen = math.sqrt(rx * rx + ry * ry + rz * rz)
+  if rLen > 1e-4 then rx, ry, rz = rx / rLen, ry / rLen, rz / rLen else rx, ry, rz = 1, 0, 0 end
+
   local minD, maxD = math.huge, -math.huge
+  local minR, maxR = math.huge, -math.huge
+  local wList = {}
   for _, wd in pairs(wheels.wheels) do
     if wd and wd.node1 ~= nil then
-      local p = obj:getNodePosition(wd.node1)
-      if p then
-        local d = p:dot(dir)
+      local p1 = obj:getNodePosition(wd.node1)
+      local p2 = wd.node2 ~= nil and obj:getNodePosition(wd.node2) or nil
+      if p1 then
+        local mx = p2 and (0.5 * (p1.x + p2.x)) or p1.x
+        local my = p2 and (0.5 * (p1.y + p2.y)) or p1.y
+        local mz = p2 and (0.5 * (p1.z + p2.z)) or p1.z
+        local d = mx * dir.x + my * dir.y + mz * dir.z
+        local lat = mx * rx + my * ry + mz * rz
         if d < minD then minD = d end
         if d > maxD then maxD = d end
+        if lat < minR then minR = lat end
+        if lat > maxR then maxR = lat end
+        wList[#wList + 1] = { wd = wd, d = d, mx = mx, my = my, mz = mz, rad = wd.radius or 0.32 }
       end
     end
   end
+
   local span = maxD - minD
   if span > 1.2 and span < 6.0 then
     wheelBase = span
+  end
+  local midD = 0.5 * (minD + maxD)
+  for i = 1, #wList do
+    if wList[i].d >= midD + 0.1 * wheelBase then
+      frontWheels[#frontWheels + 1] = wList[i].wd
+    end
+  end
+
+  -- Exact 3D CoG relative to obj:getPosition() -> Static Stability Factor (rollover cap) & front weight prior.
+  if obj.calcCenterOfGravityRel and #wList >= 2 then
+    local okCog, cog = pcall(obj.calcCenterOfGravityRel, obj, false)
+    if okCog and cog and type(cog.x) == 'number' then
+      local hSum, hCnt = 0.0, 0
+      for i = 1, #wList do
+        local w = wList[i]
+        local cpx = w.mx - up.x * w.rad
+        local cpy = w.my - up.y * w.rad
+        local cpz = w.mz - up.z * w.rad
+        local h = (cog.x - cpx) * up.x + (cog.y - cpy) * up.y + (cog.z - cpz) * up.z
+        if h > 0.1 and h < 3.5 then
+          hSum = hSum + h
+          hCnt = hCnt + 1
+        end
+      end
+      local trackW = maxR - minR
+      if hCnt >= 2 and trackW > 0.8 and trackW < 3.5 then
+        local hCG = hSum / hCnt
+        local ssf = trackW / (2.0 * hCG)
+        rolloverALat = ssf * G * SSF_SAFETY
+      end
+      if span > 1.2 and span < 6.0 then
+        local cogD = cog.x * dir.x + cog.y * dir.y + cog.z * dir.z
+        local wF = clamp((cogD - minD) / span, 0.30, 0.70)
+        kUs = clamp(K_US + (wF - 0.50) * 0.004, 0.0004, 0.0025)
+      end
+    end
+  end
+end
+
+local function updateOnlineCalibration(speed, up, steerStep)
+  -- 1. Online MAX_STEER_RAD calibration from live steered front-wheel angle (works on all vehicles).
+  if #frontWheels > 0 and obj and obj.nodeVecPlanarCosRightForward and math.abs(steerStep) < 0.06 then
+    local u = nil
+    local vd = rawget(_G, 'v')
+    local lockDeg = vd and vd.data and vd.data.input and vd.data.input.steeringWheelLock
+    if electrics and electrics.values and type(electrics.values.steering) == 'number' and type(lockDeg) == 'number' and lockDeg > 10 then
+      u = electrics.values.steering / lockDeg
+    elseif input and type(input.steering) == 'number' then
+      u = input.steering
+    end
+    if u and math.abs(u) > 0.15 then
+      local angSum, angCnt = 0.0, 0
+      for i = 1, #frontWheels do
+        local wd = frontWheels[i]
+        if wd and wd.node1 ~= nil and wd.node2 ~= nil then
+          local cosA = obj:nodeVecPlanarCosRightForward(wd.node1, wd.node2)
+          if type(cosA) == 'number' and cosA == cosA then
+            local a = math.acos(clamp(cosA, -1.0, 1.0))
+            if a > 1.5708 then a = math.pi - a end
+            if a > 0.03 and a < 1.35 then
+              angSum = angSum + a
+              angCnt = angCnt + 1
+            end
+          end
+        end
+      end
+      if angCnt > 0 then
+        local est = clamp((angSum / angCnt) / math.abs(u), 0.25, 1.10)
+        maxSteerRad = maxSteerRad + 0.08 * (est - maxSteerRad)
+      end
+    end
+  end
+
+  -- 2. Online aero downforce coefficient C_L / m from C++ net aerodynamic forces.
+  if vehicleMass and speed > 15.0 and obj and obj.calcTotalAeroForces and up then
+    local fAero = obj:calcTotalAeroForces()
+    if fAero and type(fAero.x) == 'number' then
+      local fDown = -(fAero.x * up.x + fAero.y * up.y + fAero.z * up.z)
+      local sample = clamp(fDown / (vehicleMass * speed * speed), 0.0, 0.025)
+      aeroDownCoef = aeroDownCoef + 0.04 * (sample - aeroDownCoef)
+    end
   end
 end
 
 -- Compute forward-backward friction-circle target speeds along `path` using the car's live tire grip.
 local function rebuildSpeeds()
   if not path or #path < 2 then return end
+  if not wheelBaseMeasured then measureVehicleGeometry() end
   local n = #path
   local mu = (obj and obj.getStaticFrictionCoef and obj:getStaticFrictionCoef()) or nil
   if type(mu) ~= 'number' or mu ~= mu or mu <= 0 then
@@ -111,9 +236,14 @@ local function rebuildSpeeds()
   local skill = clamp(params.aggression or 1.0, SKILL_MIN, SKILL_MAX)
   lastMu = mu
   local aLat = mu * G * BASE_GRIP * skill
+  if rolloverALat and rolloverALat < aLat then
+    aLat = rolloverALat
+  end
   if not muLogged and log then
     muLogged = true
-    log('I', 'earthRally', string.format('earthRallyDriver: rawMu=%.3f skill=%.2f aLat=%.2f m/s2 (%.2f g)', mu, skill, aLat, aLat / G))
+    log('I', 'earthRally', string.format(
+      'earthRallyDriver: rawMu=%.3f skill=%.2f aLat=%.2f m/s2 (%.2f g) ssfCap=%s kUs=%.4f aero=%.5f',
+      mu, skill, aLat, aLat / G, rolloverALat and string.format('%.2f', rolloverALat) or 'off', kUs, aeroDownCoef))
   end
   local aBrk = aLat * 0.90
   currentABrk = math.max(0.8, aBrk)
@@ -167,6 +297,7 @@ local function rebuildSpeeds()
   end
 
   local v2 = {}
+  local aeroGain = aeroDownCoef > 1e-6 and (aLat * (aeroDownCoef / G)) or 0.0
   for i = 1, n do
     local ak = math.abs(path[i].k or 0)
     if ak > 1e-5 then
@@ -183,7 +314,14 @@ local function rebuildSpeeds()
           end
         end
       end
-      v2[i] = math.min(top2, aLatEff / ak)
+      -- Closed-form speed-dependent aero downforce boost: v^2*|k| = aLatEff*(1 + aeroDownCoef*v^2/G),
+      -- capped at +40% over static aLatEff so aero cars carry real fast-sweeper speed safely.
+      local v2Corner = aLatEff / ak
+      if aeroGain > 0.0 then
+        local denom = math.max(ak * 0.714, ak - aeroGain)
+        v2Corner = aLatEff / denom
+      end
+      v2[i] = math.min(top2, v2Corner)
     else
       v2[i] = top2
     end
@@ -431,7 +569,7 @@ function M.updateGFX(dt)
     pushTelemetry(dt, 0, 0.6, 0, pb, 0, 0, 0, 0, 0, path and #path >= 2 and path[#path].s or 0, 0, 0, nil, 0)
     return
   end
-  if not wheelBaseMeasured then measureWheelBase() end
+  if not wheelBaseMeasured then measureVehicleGeometry() end
 
   local pos = obj.getFrontPosition and obj:getFrontPosition() or obj:getPosition()
   local vel = obj:getVelocity()
@@ -496,14 +634,16 @@ function M.updateGFX(dt)
   local delta = psiE
     + math.atan2(K_CTE * eY, speed + V_SOFT)
     + math.atan(wheelBase * kRef)
-    + K_US * speed * speed * kRef
+    + kUs * speed * speed * kRef
     + K_YAW * (yawPath - yawRight)
     + K_BETA * betaExcess
 
-  local steerCmd = clamp(delta / MAX_STEER_RAD, -1.0, 1.0)
+  local steerCmd = clamp(delta / maxSteerRad, -1.0, 1.0)
   local maxStep = STEER_RATE_LIMIT * dt
-  steerCmd = clamp(steerCmd, lastSteer - maxStep, lastSteer + maxStep)
+  local prevSteer = lastSteer
+  steerCmd = clamp(steerCmd, prevSteer - maxStep, prevSteer + maxStep)
   lastSteer = steerCmd
+  updateOnlineCalibration(speed, up, steerCmd - prevSteer)
 
   -- Longitudinal speed tracking with planned-deceleration feedforward + braking lookahead.
   local spdLead = math.max(4.0, speed * LOOK_SPEED_T)
@@ -613,6 +753,8 @@ function M.setActive(on)
     curIdx = 1
     needFullSearch = true
     wheelBaseMeasured = false
+    maxSteerRad = MAX_STEER_RAD
+    aeroDownCoef = 0.0
     muLogged = false
   else
     driveCar(0, 0, 0, 0)
