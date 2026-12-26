@@ -597,6 +597,30 @@ do
   check(lastCmd.brake < 0.05,
     string.format('transient 5%% tarmac mu dip on replan does not trigger phantom braking (brk=%.2f)', lastCmd.brake))
 
+  -- 19. Ultra-tight Stelvio switchback guard: at full steering lock with large heading error (psiE=0.75 rad)
+  --     and 7 m/s right at a sharp hairpin apex, driver must NOT floor throttle into the outside wall.
+  local tightSwitchback = {}
+  for s = 0, 80, 2 do
+    local k = (s >= 20 and s <= 32) and 0.18 or 0.0
+    tightSwitchback[#tightSwitchback + 1] = 0
+    tightSwitchback[#tightSwitchback + 1] = s
+    tightSwitchback[#tightSwitchback + 1] = 0
+    tightSwitchback[#tightSwitchback + 1] = k
+    tightSwitchback[#tightSwitchback + 1] = 3.5
+    tightSwitchback[#tightSwitchback + 1] = 3.5
+  end
+  driver.setActive(false)
+  driver.setActive(true)
+  driver.setParams({ aggression = 1.0, speedCap = 60, avoidCars = false })
+  -- Car heading is 0.75 rad left of path tangent (+y), moving at 7 m/s at s=30 (just 2 m before exit straight)
+  car = { x = 0, y = 28.7, heading = -0.75, v = 7.0, yawRate = 0.5, mu = 1.55, L = 2.6, maxSteer = 0.56 }
+  dynVel = makeVec3(math.sin(-0.75) * 7.0, math.cos(-0.75) * 7.0, 0)
+  driver.setPath(tightSwitchback)
+  driver.updateGFX(0.25)
+  check(lastCmd.throttle == 0 and lastCmd.brake > 0.08,
+    string.format('ultra-tight switchback cuts throttle and applies rotation brake at psiE=0.75 (thr=%.2f, brk=%.2f)',
+      lastCmd.throttle, lastCmd.brake))
+
   _G.obj.getVelocity = origGetVel
 end
 

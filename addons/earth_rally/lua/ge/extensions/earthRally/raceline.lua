@@ -17,8 +17,9 @@ M.ITERATIONS = 40      -- max active-set passes (typically converges in 3-8)
 M.POLISH_SWEEPS = 20   -- projected Gauss-Seidel sweeps after the exact solve (KKT clean-up)
 M.RIDGE = 1e-4         -- tiny Tikhonov term: fixes the heading null-space of a free far end
 M.SHORTEST_PATH_W = 0.12 -- shortest-path blend weight for medium hairpin minimum-time candidate
-M.HAIRPIN_SP_W = 3.0     -- strong shortest-path weight tested only when a tight hairpin (|k0| > 0.045, R < 22 m) is present
-M.HAIRPIN_K_MIN = 0.045  -- curvature threshold (1/m) to enable the tight-hairpin inside-apex candidate
+M.HAIRPIN_SP_W = 0.5     -- modest shortest-path blend on medium hairpins (0.045 < |k0| <= 0.09); tighter switchbacks stay outside-in V-line
+M.HAIRPIN_K_MIN = 0.045  -- curvature threshold (1/m, R < 22 m) to enable the hairpin shortest-path blend
+M.HAIRPIN_K_MAX = 0.09   -- upper curvature cap (1/m, R >= 11 m): tighter switchbacks enter on safe outside instead of hugging inside wall
 M.LATE_APEX_M = 6.0      -- late-apex forward shift (m) tested by the QSS lap-time selector
 M.QSS_LAT = 11.0         -- quasi-steady-state lateral grip (m/s^2)
 M.QSS_BRK = 10.5         -- braking deceleration (m/s^2)
@@ -212,7 +213,8 @@ local function assemble(k0, c, h2, n, ridge, spW, hpW, hpK)
   if baseW > 0 or extraW > 0 then
     local w = {}
     for j = 1, n do
-      w[j] = baseW + ((extraW > 0 and math.abs(k0[j]) > kMin) and extraW or 0)
+      local ak = math.abs(k0[j])
+      w[j] = baseW + ((extraW > 0 and ak > kMin and ak <= M.HAIRPIN_K_MAX) and extraW or 0)
     end
     for j = 1, n - 1 do
       local wj = 0.5 * (w[j] + w[j + 1])
@@ -503,8 +505,12 @@ function M.solve(rawIds, nodes, carPos, opts)
     local offTrack = math.min(0.8, 3.38 * absK)
     local hairpinPad = absK > 0.04 and math.min(0.8, (absK - 0.04) * 10.0) or 0.0
     local inHalfCorr = math.max(0, halfCorr - offTrack - hairpinPad)
-    local leftCorr = k0[i] < 0 and inHalfCorr or halfCorr
-    local rightCorr = k0[i] > 0 and inHalfCorr or halfCorr
+    -- On ultra-tight switchbacks (R < 16.7 m), OSM width often extends into the outer stone wall/shoulder:
+    -- pad and cap the outside bound too so the V-line enters on the safe outside without hitting outer barriers.
+    local outPad = absK > 0.06 and math.min(1.0, (absK - 0.06) * 12.0) or 0.0
+    local outHalfCorr = math.max(0, math.min(halfCorr - outPad, absK > 0.08 and 1.8 or halfCorr))
+    local leftCorr = k0[i] < 0 and inHalfCorr or outHalfCorr
+    local rightCorr = k0[i] > 0 and inHalfCorr or outHalfCorr
     -- Cap offset below 0.7 / |k0| so adjacent shifted normals can never cross on sharp kinks.
     local curvCap = 0.7 / math.max(absK, 1e-4)
     local baseOff = (st[i].x - st[i].linX) * nx[i] + (st[i].y - st[i].linY) * ny[i]

@@ -696,6 +696,12 @@ function M.updateGFX(dt)
   -- Longitudinal speed tracking with planned-deceleration feedforward + braking lookahead.
   local spdLead = math.max(4.0, speed * LOOK_SPEED_T)
   local _, vTarget = sampleAtS(curIdx, sAt + spdLead)
+  local absPsi = math.abs(psiE)
+  -- On ultra-tight hairpins (|k| > 0.08 or |psiE| > 14 deg), do not let the 4 m exit lookahead
+  -- accelerate above the current station's corner limit before the car finishes rotating.
+  if (absPsi > 0.25 or math.abs(kHere) > 0.08) and vHere < vTarget then
+    vTarget = vHere
+  end
   if avoidCap and avoidCap < vTarget then vTarget = avoidCap end
   if params.speedCap and params.speedCap < vTarget then vTarget = params.speedCap end
 
@@ -713,13 +719,28 @@ function M.updateGFX(dt)
   local throttle, brake, pbrake = 0.0, 0.0, 0.0
   if vTarget < 0.3 and vFwd < 0.5 then
     brake, pbrake = 0.6, 1.0
-  elseif math.abs(psiE) > 1.25 and speed > 2.0 then
+  elseif absPsi > 1.25 and speed > 2.0 then
     -- Severe heading error (spun sideways/backwards): cut throttle and stabilize instead of flooring into a bank.
     brake = 0.45
+  elseif absPsi > 0.65 and speed > 4.0 then
+    -- Tight switchback rotation guard: slow down when still >37 deg off-heading so full lock can rotate the car.
+    brake = clamp((absPsi - 0.50) * 0.45, 0.10, 0.45)
   elseif brakeFF > 0.05 and dv < 0.1 then
     brake = clamp(brakeFF + math.max(0.0, -dv) * KP_BRAKE, 0.0, 1.0)
   elseif dv >= -0.3 then
-    throttle = clamp(0.15 + dv * KP_THROTTLE, 0.0, currentThrottleCap)
+    if math.abs(kHere) > 0.08 and absPsi > 0.25 and speed > 3.0 then
+      -- Tight hairpin coast/roll phase: let the front tires rotate the car off-throttle until lined up for exit.
+      throttle = 0.0
+    else
+      local thrCap = currentThrottleCap
+      if absPsi > 0.35 and speed > 2.0 then
+        thrCap = thrCap * clamp(1.0 - (absPsi - 0.35) / 0.45, 0.20, 1.0)
+      end
+      if math.abs(steerCmd) > 0.90 and absPsi > 0.25 and speed > 2.0 then
+        thrCap = math.min(thrCap, 0.30)
+      end
+      throttle = clamp(0.15 + dv * KP_THROTTLE, 0.0, thrCap)
+    end
   else
     brake = clamp(brakeFF * 0.5 + (-dv - 0.2) * KP_BRAKE, 0.0, 1.0)
   end
