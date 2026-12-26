@@ -23,7 +23,7 @@ flowchart LR
     Planner["rebuildSpeeds()\nFriction-Circle Forward-Backward\nusing obj:getStaticFrictionCoef()"]
     Proj["projectToPath()\nFront Axle + Switchback Penalty"]
     Avoid["checkObstacles()\nPath-Frenet via mapmgr.objects"]
-    Lat["Augmented Stanley Steering\n6-Term Control Law + Rate Limit"]
+    Lat["Augmented Stanley Steering\n5-Term Control Law + Rate Limit"]
     Lon["Longitudinal Controller\nBrake FF + P-Control + Guards"]
   end
 
@@ -139,19 +139,21 @@ $$\text{dot}_i = \hat{\mathbf{t}}_i \cdot \hat{\mathbf{f}}, \qquad \text{score}_
 
 ## 3. Vehicle-Side Forward–Backward Friction-Circle Speed Planner (`rebuildSpeeds`)
 
-Reference implementation: `earthRallyDriver.lua:11-15, 102-159`. Called automatically whenever a new path arrives (`setPath`) or when `aggression` ($\Delta \ge 0.01$) or `speedCap` ($\Delta \ge 0.5$) changes (`setParams`).
+Reference implementation: `earthRallyDriver.lua:11-15, 37-40, 232-375, 587-595`. Called automatically whenever a new path arrives (`setPath`), when `aggression` ($\Delta \ge 0.01$) or `speedCap` ($\Delta \ge 0.5$) changes (`setParams`), or when smoothed live surface friction shifts by $\ge 10\%$ (`MU_POLL_INTERVAL_S = 0.25 s`).
 
-### Live Tire Grip & Calibrated Difficulty Law
+### Live Tire Grip (`muSmooth`) & Calibrated Difficulty Law
 
-1. **Reading & clamping static friction (`earthRallyDriver.lua:105-110`)**:
-   Reads `obj:getStaticFrictionCoef()`. If non-numeric, `NaN`, or $\le 0$, defaults to `1.0`; otherwise clamps to $\mu \in [0.08, 2.5]$.
+1. **Reading, clamping & smoothing static friction (`earthRallyDriver.lua:232-252, 587-595`)**:
+   Reads `obj:getStaticFrictionCoef()` (clamped to $\mu \in [0.08, 2.5]$, ignoring invalid/airborne $\le 0$ samples) into `muSmooth`:
+   - Small load fluctuations ($< 20\%$) are smoothed with a slow EMA (`MU_EMA_TAU = 1.5 s`) so transient high-speed tire-load dips on tarmac never cause phantom braking jabs on replans.
+   - Real surface transitions ($\ge 20\%$, e.g. tarmac $\leftrightarrow$ gravel/ice) snap `muSmooth` immediately and trigger `rebuildSpeeds()` within `0.25 s`.
    - *Important BeamNG quirk:* `obj:getStaticFrictionCoef()` reports the **raw contact-patch static friction coefficient** ($\mu \approx 1.56$ on sport tires), not the achievable whole-car sustained lateral $g$ (which is reduced by load transfer, suspension compliance, and slip-angle roll-off).
-2. **Single calibrated grip & difficulty law (`earthRallyDriver.lua:111-124`)**:
+2. **Single calibrated grip & difficulty law (`earthRallyDriver.lua:256-278`)**:
    $$\text{skill} = \operatorname{clamp}(\text{aggression},\; 0.60,\; 1.00)$$
-   $$a_{\text{lat}} = \mu \cdot g \cdot \text{BASE\_GRIP} \cdot \text{skill}$$
+   $$a_{\text{lat}} = \min\!\big(\mu_{\text{smooth}} \cdot g \cdot \text{BASE\_GRIP} \cdot \text{skill},\; a_{\text{SSF}}\big)$$
    $$a_{\text{brk}} = 0.90 \, a_{\text{lat}}, \qquad \text{currentABrk} = \max(0.8,\; a_{\text{brk}})$$
    $$\text{throttleCap} = 0.75 + (1.00 - 0.75)\,\frac{\text{skill} - 0.60}{1.00 - 0.60}$$
-   $$a_{\text{acc}} = \min(0.65 \, a_{\text{lat}},\; 7.5) \cdot \text{throttleCap}$$
+   $$a_{\text{acc}} = \min(1.10 \, a_{\text{lat}},\; 14.0) \cdot \text{throttleCap}$$
    $$v_{\text{top}} = \max\!\left(5.0,\; \min(\text{speedCap},\; 80.0)\right)$$
 
 | Constant / Symbol | Value / Range | Units | Role | Citation |
@@ -159,48 +161,52 @@ Reference implementation: `earthRallyDriver.lua:11-15, 102-159`. Called automati
 | $g$ (`G`) | `9.81` | $\text{m/s}^2$ | Standard gravity | `earthRallyDriver.lua:11` |
 | `BASE_GRIP` | `0.70` | dimensionless | Converts raw patch static $\mu$ to whole-car cornering envelope ($\mu \approx 1.56 \implies 1.09\,g$ at `skill = 1.0`) | `earthRallyDriver.lua:12` |
 | `SKILL_MIN` / `SKILL_MAX` | `0.60` / `1.00` | dimensionless | Easy-to-Pro difficulty multiplier bounds | `earthRallyDriver.lua:13-14` |
-| `THROTTLE_CAP_MIN` | `0.75` | dimensionless | Linear pedal ceiling at `SKILL_MIN` (reaches `1.00` at `SKILL_MAX`) | `earthRallyDriver.lua:15, 119-120` |
-| $a_{\text{lat}}$ | $\mu g \cdot 0.70 \cdot \text{skill}$ | $\text{m/s}^2$ | Lateral acceleration budget | `earthRallyDriver.lua:113` |
-| $a_{\text{brk}}$ | $0.90 \, a_{\text{lat}}$ | $\text{m/s}^2$ | Peak straight-line braking budget | `earthRallyDriver.lua:117` |
-| $a_{\text{acc}}$ | $\min(0.65 a_{\text{lat}}, 7.5)\cdot\text{throttleCap}$ | $\text{m/s}^2$ | Peak longitudinal acceleration budget | `earthRallyDriver.lua:121` |
-| $v_{\text{top}}$ | $[5.0, 80.0]$ | $\text{m/s}$ | Hard planner top speed ($80\text{ m/s} = 288\text{ km/h}$) | `earthRallyDriver.lua:122` |
+| `THROTTLE_CAP_MIN` | `0.75` | dimensionless | Linear pedal ceiling at `SKILL_MIN` (reaches `1.00` at `SKILL_MAX`) | `earthRallyDriver.lua:15, 274-275` |
+| `MU_EMA_TAU` / `MU_SNAP_REL` | `1.5 s` / `0.20` | $\text{s}$ / ratio | Filters transient tarmac $\mu$ dips while snapping immediately on real surface changes | `earthRallyDriver.lua:39-40, 240-250` |
+| $a_{\text{lat}}$ | $\min(\mu g \cdot 0.70 \cdot \text{skill},\; a_{\text{SSF}})$ | $\text{m/s}^2$ | Lateral acceleration budget (capped by Static Stability Factor rollover cap for tall vehicles) | `earthRallyDriver.lua:261-264` |
+| $a_{\text{brk}}$ | $0.90 \, a_{\text{lat}}$ | $\text{m/s}^2$ | Peak straight-line braking budget | `earthRallyDriver.lua:272` |
+| $a_{\text{acc}}$ | $\min(1.10 a_{\text{lat}}, 14.0)\cdot\text{throttleCap}$ | $\text{m/s}^2$ | Peak longitudinal acceleration budget (allows supercars full throttle on exits while `gripLeftMid` + `earthRallyAssist` protect traction) | `earthRallyDriver.lua:276` |
+| $v_{\text{top}}$ | $[5.0, 80.0]$ | $\text{m/s}$ | Hard planner top speed ($80\text{ m/s} = 288\text{ km/h}$) | `earthRallyDriver.lua:277` |
 
-### Friction-Circle Three-Pass Profile
+### 3D-Aware Friction-Circle Three-Pass Profile
 
-1. **Corner-speed ceiling (`earthRallyDriver.lua:126-130`)**:
-   $$v_i^2 = \begin{cases} \min\!\left(v_{\text{top}}^2,\; \dfrac{a_{\text{lat}}}{|k_i|}\right) & |k_i| > 10^{-5} \\ v_{\text{top}}^2 & \text{otherwise} \end{cases}$$
-2. **Combined-slip friction circle (`gripLeft`, `earthRallyDriver.lua:132-135`)**:
-   At station $i$ with squared speed $w^2$, the lateral acceleration fraction is $u = \dfrac{w^2 |k_i|}{\max(a_{\text{lat}}, 1.0)}$, leaving longitudinal grip fraction:
-   $$\text{gripLeft}(i, w^2) = \sqrt{\max\!\left(0,\; 1 - u^2\right)}$$
-3. **Backward braking pass (`earthRallyDriver.lua:138-142`)**:
-   Iterates $i = n - 1$ down to $1$ with $\Delta s_i = \max(0.1, s_{i+1} - s_i)$. The far end $v_n$ is left **free** at its corner-limited speed (never forced to $0$, so rolling path windows do not cause phantom braking near the horizon):
-   $$b_i = a_{\text{brk}} \cdot \text{gripLeft}(i + 1,\; v_{i+1}^2), \qquad v_i^2 \leftarrow \min\!\left(v_i^2,\; v_{i+1}^2 + 2\,\Delta s_i\, b_i\right)$$
-4. **Forward acceleration pass (`earthRallyDriver.lua:145-149`)**:
-   Iterates $i = 1$ up to $n - 1$, applying a linear aero/power falloff factor $\max(0.05, 1 - v_i^2 / v_{\text{top}}^2)$ inside the friction circle:
-   $$a_i = a_{\text{acc}} \cdot \max\!\left(0.05,\; 1 - \frac{v_i^2}{v_{\text{top}}^2}\right) \cdot \text{gripLeft}(i,\; v_i^2), \qquad v_{i+1}^2 \leftarrow \min\!\left(v_{i+1}^2,\; v_i^2 + 2\,\Delta s_i\, a_i\right)$$
-5. Finally, $v_i = \sqrt{\max(0, v_i^2)}$ is stored on each station (`earthRallyDriver.lua:151-153`).
+1. **Denoised 3D elevation & corner-speed ceiling (`earthRallyDriver.lua:280-347`)**:
+   Applies a 3-point median filter + `[0.25, 0.5, 0.25]` smoothing to `path[i].z` to compute per-segment grade $\sin\theta_i$ and vertical crest curvature $k_{\text{vert}}$. Corner speeds incorporate gentle crest unloading (up to 15% grip reduction) and online-learned aero downforce (`aeroDownCoef` from `obj:calcTotalAeroForces()`, up to +40% static $a_{\text{lat}}$):
+   $$v_i^2 = \begin{cases} \min\!\left(v_{\text{top}}^2,\; \dfrac{a_{\text{lat,eff}}}{\max(0.714\,|k_i|,\; |k_i| - a_{\text{lat}}\,c_{\text{aero}}/g)}\right) & |k_i| > 10^{-5} \\ v_{\text{top}}^2 & \text{otherwise} \end{cases}$$
+2. **Segment-midpoint combined-slip friction circle (`gripLeftMid`, `earthRallyDriver.lua:349-354`)**:
+   Evaluates lateral utilization at the segment midpoint curvature $k_{\text{mid},i} = \tfrac{1}{2}(|k_i| + |k_{i+1}|)$ so sharp hairpin apexes (where endpoint $u = 1.0$) do not create a 10 m zero-grip flat-speed plateau on the two flanking segments:
+   $$u_i(w^2) = \frac{w^2 \, k_{\text{mid},i}}{\max(a_{\text{lat}}, 1.0)}, \qquad \text{gripLeftMid}(i, w^2) = \sqrt{\max\!\left(0,\; 1 - u_i^2\right)}$$
+3. **Backward braking pass (`earthRallyDriver.lua:356-369`)**:
+   Iterates $i = n - 1$ down to $1$ with $\Delta s_i = \max(0.1, s_{i+1} - s_i)$ and grade adjustment ($\pm g\sin\theta_i$). The far end $v_n$ is left **free** at its corner-limited speed:
+   $$b_{\text{base},i} = a_{\text{brk}} \cdot \text{gripLeftMid}(i,\; v_{i+1}^2), \qquad v_i^2 \leftarrow \min\!\left(v_i^2,\; v_{i+1}^2 + 2\,\Delta s_i\, b_i\right)$$
+4. **Forward acceleration pass (`earthRallyDriver.lua:371-384`)**:
+   Iterates $i = 1$ up to $n - 1$, applying power falloff $\max(0.05, 1 - v_i^2 / v_{\text{top}}^2)$, midpoint friction circle, and grade adjustment:
+   $$a_{\text{base},i} = a_{\text{acc}} \cdot \max\!\left(0.05,\; 1 - \frac{v_i^2}{v_{\text{top}}^2}\right) \cdot \text{gripLeftMid}(i,\; v_i^2), \qquad v_{i+1}^2 \leftarrow \min\!\left(v_{i+1}^2,\; v_i^2 + 2\,\Delta s_i\, a_i\right)$$
+5. Finally, $v_i = \sqrt{\max(0, v_i^2)}$ is stored on each station (`earthRallyDriver.lua:386-388`).
 
-> **Why it exists / what breaks without it:** Planning in vehicle Lua using live `obj:getStaticFrictionCoef()` adapts automatically to slicks, sport tires, gravel tires, or wet/dirt cars without hardcoding per-vehicle tables in GE. Without the friction-circle `gripLeft` term, the planner would demand full braking while already at peak lateral $g$ on corner entry, washing out the front tires or locking the inside wheels.
+> **Why it exists / what breaks without it:** Planning in vehicle Lua using smoothed live `obj:getStaticFrictionCoef()` adapts automatically to slicks, sport tires, gravel tires, or wet/dirt cars without hardcoding per-vehicle tables in GE. Using midpoint curvature `gripLeftMid` prevents a 10 m zero-grip plateau around sharp hairpins (+0.3–0.45 s saved per hairpin), and `muSmooth` prevents single-frame contact-patch load dips from triggering phantom braking jabs on replans.
 
 ---
 
 ## 4. Augmented High-Speed Stanley Steering Controller (`updateGFX`)
 
-Reference implementation: `earthRallyDriver.lua:16-24, 372-404`.
+Reference implementation: `earthRallyDriver.lua:16-28, 619-676`.
 
-### Full 6-Term Control Law
+### Full 5-Term Control Law
 
-The desired front-wheel steer angle $\delta$ (in radians, positive = steer right) is computed each frame as:
+Because front-axle Stanley heading error $\psi_e$ already equals $L\kappa - \alpha_r$ in steady-state cornering, the exact required steer angle is $\delta_{\text{req}} = \psi_e + \alpha_f$. Adding kinematic Ackermann $\arctan(L\kappa)$ on top of $\psi_e$ double-counts $L\kappa$ (cutting hairpins inside by ~1 m). The corrected 5-term control law computes desired front-wheel steer angle $\delta$ (radians, positive = steer right) as:
 
-$$\delta = \underbrace{\psi_e}_{\text{1. Heading}} + \underbrace{\arctan\!\left(\frac{k_{\text{cte}}\, e_y}{v + v_{\text{soft}}}\right)}_{\text{2. Cross-track}} + \underbrace{\arctan(L\,\kappa_{\text{ref}})}_{\text{3. Ackermann FF}} + \underbrace{k_{\text{us}}\, v^2 \kappa_{\text{ref}}}_{\text{4. Understeer FF}} + \underbrace{k_{\text{yaw}}(\dot\psi_{\text{path}} - \dot\psi_{\text{right}})}_{\text{5. Yaw-rate damping}} + \underbrace{k_\beta\, \beta_{\text{excess}}}_{\text{6. Slip-angle catch}}$$
+$$\delta = \underbrace{\psi_e}_{\text{1. Heading}} + \underbrace{\arctan\!\left(\frac{k_{\text{cte}}\, e_y}{v + v_{\text{soft}}}\right)}_{\text{2. Cross-track}} + \underbrace{\alpha_{f,\text{ff}}}_{\text{3. Front-slip FF}} + \underbrace{k_{\text{yaw}}(\dot\psi_{\text{path}} - \dot\psi_{\text{right}})}_{\text{4. Yaw-rate damping}} + \underbrace{k_\beta\, \beta_{\text{excess}}}_{\text{5. Transient slip catch}}$$
 
 with supporting terms:
 
-$$d_{\text{curv}} = \operatorname{clamp}(v \cdot t_{\text{curv}},\; 2.0,\; 10.0), \qquad \kappa_{\text{ref}} = k(s_{\text{at}} + d_{\text{curv}}), \qquad \dot\psi_{\text{path}} = v \cdot \kappa_{\text{ref}}$$
+$$k_{\text{here}} = k(s_{\text{at}}), \qquad d_{\text{curv}} = \operatorname{clamp}(v \cdot t_{\text{curv}},\; 2.0,\; 16.0), \qquad \kappa_{\text{ref}} = k(s_{\text{at}} + d_{\text{curv}})$$
 
-$$\beta_{\text{right}} = \begin{cases} \operatorname{atan2}(v_{\text{lat}}, v) & v > 5.0\text{ m/s} \\ 0 & \text{otherwise} \end{cases}, \qquad \beta_{\text{excess}} = \begin{cases} \beta_{\text{right}} - \beta_{\text{dz}} & \beta_{\text{right}} > \beta_{\text{dz}} \\ \beta_{\text{right}} + \beta_{\text{dz}} & \beta_{\text{right}} < -\beta_{\text{dz}} \\ 0 & |\beta_{\text{right}}| \le \beta_{\text{dz}} \end{cases}$$
+$$\dot\psi_{\text{path}} = v \cdot k_{\text{here}}, \qquad \alpha_{f,\text{ff}} = \operatorname{clamp}\!\left(k_{f,\text{base}} \cdot \operatorname{clamp}\!\left(\frac{\mu_{\text{ref}}}{\max(\mu, 0.45)},\; 0.75,\; 2.4\right) \cdot v^2 \kappa_{\text{ref}},\; -0.35,\; 0.35\right)$$
 
-Output normalization and rate limiting (`earthRallyDriver.lua:401-404`):
+$$\beta_{\text{right}} = \begin{cases} \operatorname{atan2}(v_{\text{lat}}, v) & v > 5.0\text{ m/s} \\ 0 & \text{otherwise} \end{cases}, \qquad \beta_{\text{dyn}} = \beta_{\text{right}} - \beta_{\text{ema}}, \qquad \beta_{\text{excess}} = \begin{cases} \beta_{\text{dyn}} - \beta_{\text{dz}} & \beta_{\text{dyn}} > \beta_{\text{dz}} \\ \beta_{\text{dyn}} + \beta_{\text{dz}} & \beta_{\text{dyn}} < -\beta_{\text{dz}} \\ 0 & |\beta_{\text{dyn}}| \le \beta_{\text{dz}} \end{cases}$$
+
+Output normalization (using online-calibrated `maxSteerRad`) and rate limiting (`earthRallyDriver.lua:670-675`):
 
 $$u_{\text{raw}} = \operatorname{clamp}\!\left(\frac{\delta}{\delta_{\max}},\; -1.0,\; 1.0\right), \qquad u_{\text{steer}} = \operatorname{clamp}\!\left(u_{\text{raw}},\; u_{\text{prev}} - r_{\max}\Delta t,\; u_{\text{prev}} + r_{\max}\Delta t\right)$$
 
@@ -208,25 +214,25 @@ $$u_{\text{raw}} = \operatorname{clamp}\!\left(\frac{\delta}{\delta_{\max}},\; -
 
 | Symbol / Constant | Value | Units | Term / Purpose | Citation |
 | :--- | :--- | :--- | :--- | :--- |
-| $v$ (`speed`) | $\max(0, v_{\text{fwd}})$ | $\text{m/s}$ | Non-negative forward speed | `earthRallyDriver.lua:354` |
-| $L$ (`wheelBase`) | measured (`2.6` fallback) | $\text{m}$ | Vehicle wheelbase for kinematic Ackermann angle | `earthRallyDriver.lua:40, 77-99` |
+| $v$ (`speed`) | $\max(0, v_{\text{fwd}})$ | $\text{m/s}$ | Non-negative forward speed | `earthRallyDriver.lua:611` |
 | `K_CTE` ($k_{\text{cte}}$) | `2.4` | $\text{s}^{-1}$ | Stanley cross-track feedback gain | `earthRallyDriver.lua:18` |
 | `V_SOFT` ($v_{\text{soft}}$) | `6.0` | $\text{m/s}$ | Low-speed denominator softening (prevents violent steering at crawl speeds) | `earthRallyDriver.lua:19` |
-| `LOOK_CURV_T` ($t_{\text{curv}}$) | `0.18` | $\text{s}$ | Curvature preview time (clamped to $2\text{–}10\text{ m}$ lead); compensates steering actuator & tire relaxation lag | `earthRallyDriver.lua:24, 378` |
-| `K_US` ($k_{\text{us}}$) | `0.0012` | $\text{rad}/(\text{m/s}^2)$ | Dynamic understeer-gradient feedforward ($v^2 \kappa_{\text{ref}} = a_{\text{lat,ref}}$) | `earthRallyDriver.lua:20, 397` |
-| `K_YAW` ($k_{\text{yaw}}$) | `0.14` | $\text{rad}/(\text{rad/s})$ | Yaw-rate tracking / damping gain against $\dot\psi_{\text{path}} - \dot\psi_{\text{right}}$ | `earthRallyDriver.lua:21, 398` |
-| `K_BETA` ($k_\beta$) | `0.30` | $\text{rad/rad}$ | Excess body slip-angle countersteer gain | `earthRallyDriver.lua:22, 399` |
-| `BETA_DEADZONE` ($\beta_{\text{dz}}$) | `math.rad(2.5)` (`0.04363`) | $\text{rad}$ | Slip deadzone ($2.5^\circ$); avoids fighting normal high-grip cornering slip while catching oversteer early | `earthRallyDriver.lua:23, 386-391` |
-| `MAX_STEER_RAD` ($\delta_{\max}$) | `0.56` ($\approx 32.1^\circ$) | $\text{rad}$ | Approximate front-wheel lock angle for normalizing $\delta \to [-1, 1]$ | `earthRallyDriver.lua:16, 401` |
-| `STEER_RATE_LIMIT` ($r_{\max}$) | `4.5` | $\text{norm/s}$ | Max slew rate on normalized steering (prevents high-speed chatter/oscillation) | `earthRallyDriver.lua:17, 402-403` |
+| `K_FRONT_SLIP` ($k_{f,\text{base}}$) | `0.0082` (scaled by $w_F/0.50$) | $\text{rad}/(\text{m/s}^2)$ | Nominal front-axle tire slip compliance ($\approx 4.6^\circ/g$ on tarmac; scaled by `1/mu` for gravel/loose) | `earthRallyDriver.lua:20, 176, 658` |
+| `MU_SLIP_REF` ($\mu_{\text{ref}}$) | `1.40` | dimensionless | Reference static friction coef for `K_FRONT_SLIP` | `earthRallyDriver.lua:21, 657` |
+| `LOOK_CURV_T` ($t_{\text{curv}}$) | `0.18` | $\text{s}$ | Curvature preview time (clamped to $2\text{–}16\text{ m}$ lead) for `alphaFrontFF` only; compensates tire/actuator lag up to 320 km/h | `earthRallyDriver.lua:27, 636` |
+| `K_YAW` ($k_{\text{yaw}}$) | `0.14` | $\text{rad}/(\text{rad/s})$ | Yaw-rate damping gain against local $\dot\psi_{\text{path}} = v\,k_{\text{here}}$ (no premature turn-in/exit kick) | `earthRallyDriver.lua:23, 641, 667` |
+| `K_BETA` ($k_\beta$) | `0.30` | $\text{rad/rad}$ | High-passed transient body slip-angle countersteer gain (zero steady-state bias) | `earthRallyDriver.lua:24, 668` |
+| `BETA_DEADZONE` ($\beta_{\text{dz}}$) | `math.rad(2.0)` (`0.03491`) | $\text{rad}$ | Transient slip deadzone ($2.0^\circ$) applied to high-passed $\beta_{\text{dyn}}$ | `earthRallyDriver.lua:25, 648-653` |
+| `BETA_HP_TAU` ($\tau_\beta$) | `0.60` | $\text{s}$ | High-pass filter time constant separating steady cornering attitude from snap oversteer | `earthRallyDriver.lua:26, 645-647` |
+| `MAX_STEER_RAD` ($\delta_{\max}$) | `0.56` default (calibrated online) | $\text{rad}$ | Front-wheel lock angle refined online via `nodeVecPlanarCosRightForward` | `earthRallyDriver.lua:16, 186-214, 670` |
+| `STEER_RATE_LIMIT` ($r_{\max}$) | `8.0` | $\text{norm/s}$ | Chatter guard set above `'FILTER_AI'`'s `4.0 * rateMult` smoother so it never bottlenecks rapid countersteer | `earthRallyDriver.lua:17, 671-673` |
 
 ### Why Each Augmentation Exists (What Breaks Without It)
 
-- **Terms 1–2 (Classic Stanley)**: Geometrically stable at low speeds, but at $30\text{–}60\text{ m/s}$ a pure Stanley controller must accumulate a large cross-track error $e_y$ just to generate steady-state cornering steer, causing wide apex misses.
-- **Term 3 (Ackermann FF) + `LOOK_CURV_T`**: Supplies the exact kinematic turn-in angle $0.18\text{ s}$ early so the tire slip angle builds right as the corner begins.
-- **Term 4 (Understeer Gradient FF)**: Real pneumatic tires require additional front slip angle proportional to lateral acceleration $v^2 \kappa_{\text{ref}}$; without $k_{\text{us}} v^2 \kappa_{\text{ref}}$, fast sweepers systematically drift wide of the racing line.
-- **Term 5 (Yaw-Rate Damping)**: Penalizes yaw overshoot/undershoot relative to the path's target yaw rate $v \kappa_{\text{ref}}$, damping high-speed chassis oscillation on bumpy asphalt and gravel.
-- **Term 6 (Deadzoned Slip-Angle Catch)**: Ignores normal $\le 2.5^\circ$ cornering slip so it doesn't fight turn-in, then smoothly adds proportional countersteer as soon as the rear steps out past $2.5^\circ$.
+- **Terms 1–2 (Front-Axle Stanley)**: Geometrically stable at all speeds and naturally supplies kinematic Ackermann $L\kappa$ plus rear-slip countersteer $-\alpha_r$ via $\psi_e$; without front-slip FF, fast sweepers and gravel corners must accumulate ~0.9–1.3 m of wide `eY` to build front tire slip angle.
+- **Term 3 (Front-Axle Slip FF `alphaFrontFF` + `LOOK_CURV_T`)**: Supplies the missing steady-state front slip angle $\alpha_f = \frac{m l_r}{L C_f} v^2 \kappa_{\text{ref}}$ $0.18\text{ s}$ early without double-counting kinematic Ackermann $L\kappa$.
+- **Term 4 (Local Yaw-Rate Damping)**: Tracks local path yaw rate $v k_{\text{here}}$ rather than previewed $v \kappa_{\text{ref}}$, damping chassis oscillation without firing premature turn-in or pre-exit steering kicks.
+- **Term 5 (High-Passed Transient Slip Catch)**: Filters out steady-state cornering slip (especially $-3^\circ$ to $-8^\circ$ on sweepers and gravel) so steady cornering has zero countersteer bias while snap oversteer is still caught immediately.
 
 ### Why `'FILTER_AI'` Is Used Instead of `FILTER_DIRECT`
 

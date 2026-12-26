@@ -248,11 +248,11 @@ Given candidate offsets $\alpha$, `M.qssTime` ([raceline.lua](file:///c:/Users/m
 2. **Friction-circle longitudinal grip reserve:**
    $$g(i, w^2) = \sqrt{\max\!\left(0,\ 1 - \left(\frac{w^2 \kappa_i}{a_{\text{lat}}}\right)^2\right)}$$
 
-3. **Three-pass integration** (Forward $\to$ Backward $\to$ Forward):
+3. **Three-pass integration** (Forward $\to$ Backward $\to$ Forward) using segment **midpoint curvature** $k_{\text{mid},i} = \tfrac{1}{2}(\kappa_i + \kappa_{i+1})$ in $g_{\text{mid}}(i, w^2) = \sqrt{\max(0, 1 - (w^2 k_{\text{mid},i} / a_{\text{lat}})^2)}$ (matches `earthRallyDriver.lua` and eliminates the zero-grip plateau on segments flanking sharp hairpin apexes):
    - **Forward pass 1** ($i = 1 \to n-1$):
-     $$a_i = a_{\text{acc}} \cdot \max\!\left(0,\ 1 - \frac{v_i^2}{v_{\text{top}}^2}\right) \cdot g(i, v_i^2), \qquad v_{i+1}^2 \leftarrow \min\!\left(v_{i+1}^2,\ v_i^2 + 2\,ds_i\,a_i\right)$$
+     $$a_i = a_{\text{acc}} \cdot \max\!\left(0,\ 1 - \frac{v_i^2}{v_{\text{top}}^2}\right) \cdot g_{\text{mid}}(i, v_i^2), \qquad v_{i+1}^2 \leftarrow \min\!\left(v_{i+1}^2,\ v_i^2 + 2\,ds_i\,a_i\right)$$
    - **Backward braking pass** ($i = n-1 \to 1$):
-     $$b_i = a_{\text{brk}} \cdot g(i+1, v_{i+1}^2), \qquad v_i^2 \leftarrow \min\!\left(v_i^2,\ v_{i+1}^2 + 2\,ds_i\,b_i\right)$$
+     $$b_i = a_{\text{brk}} \cdot g_{\text{mid}}(i, v_{i+1}^2), \qquad v_i^2 \leftarrow \min\!\left(v_i^2,\ v_{i+1}^2 + 2\,ds_i\,b_i\right)$$
    - **Forward pass 2** ($i = 1 \to n-1$): Repeats the forward pass so any station lowered by the braking pass re-accelerates consistently with its reduced entry speed and freed lateral grip.
 
 4. **Trapezoidal travel time:**

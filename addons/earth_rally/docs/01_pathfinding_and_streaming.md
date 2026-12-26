@@ -251,13 +251,16 @@ Invoked when both `pathGraph()` and `walkGraph()` return `nil` (e.g., the rival 
 | `M.SPEED_INTERVAL_S` | `0.2 s` | Fast-loop updates: `applySpeed`, `applyAggression`, `applyAwareness`, `applyCustomObstacles` |
 | `driveOffset` (`main.lua:341`) | $(i - 1)\frac{1.0}{N}\text{ s}$ | Staggers `steer()` across $N$ pack rivals so Dijkstra/raceline solves don't spike the same frame |
 
-### 4.2 Replan Trigger & Dynamic Horizon (`rival.lua:9, 753-756`)
+### 4.2 Replan Trigger & Dynamic Horizon (`rival.lua:9, 775-805`)
 
-On every `DRIVE_INTERVAL_S` tick, `steer()` computes the lookahead horizon:
-$$\text{horizon} = \max\!\big(\text{REPLAN\_BELOW\_M},\; v \cdot 6\big) = \max(200\text{ m},\; 6v)$$
-At 50 m/s (180 km/h), the rival replans as soon as remaining runway drops to 300 m (6 seconds of travel).
+On every `DRIVE_INTERVAL_S` tick, `steer()` evaluates `needReplan`:
 
-Let `activeEnd = (racingLine and rlCommittedEndS) or planEnd` and `stalled = (grace <= 0) and (speed < 3.0) and (not holding)`. A replan runs when:
+- **Stock AI:** uses a single speed-scaled horizon $\text{horizon} = \max(200\text{ m},\; 6v)$ and replans when `stalled`, `not activeEnd`, or `activeEnd - s <= horizon`.
+- **Custom AI (`customDriver == true`):** uses a capped two-tier horizon with corner deferral so 180–250+ km/h sections never spam 1–2 s replans mid-sweeper:
+  - **Eager (straight) horizon:** $\min(0.60 \cdot 450,\; \max(200,\; 4.5v)) \le 270\text{ m}$, gated by at least `80 m` of progress since `ext.lastReplanS` and **deferred** while loaded in a corner (`trackKappaAt(track, s, 20) > 0.004` or $|v_{\text{lat}}| > 1.0\text{ m/s}$).
+  - **Forced (safety) horizon:** $\min(0.40 \cdot 450,\; \max(120,\; 3.0v)) \le 180\text{ m}$, which replans immediately regardless of corner state or spacing.
+
+Let `activeEnd = (racingLine and rlCommittedEndS) or planEnd` and `stalled = (grace <= 0) and (speed < 3.0) and (not holding)`. For Stock AI, a replan runs when:
 ```lua
 needReplan = stalled
           or not activeEnd
@@ -317,12 +320,11 @@ BeamNG.Earth rebases the floating origin periodically (~15 km) to maintain singl
 During normal driving (no rebase), the server streams a new graph every `400 m` (`REBUILD_M`) and `navgraph.lua` re-clips every `150 m` (`RECLIP_M`):
 
 1. **`navgraph.lua:apply()`** (`navgraph.lua:686-725`) calls `map.reset(nodes)` (unless `SKIP_SAME` detects an identical clip), queues `mapmgr.requestMap()` on all vehicles, and fires `api._contentChanged('graph', ...)`.
-2. **`main.lua:onBeamNGEarthContentChanged(info)`** (`main.lua:497-502`) sees `info.kinds.graph` and calls `r.graphChanged()` (`rival.lua:1910-1915`):
-   - **Tail-preservation check**: checks whether `lastTail` still exists in `map.getMap().nodes`.
-   - If `lastTail` is still present, `planEnd` and `lastChain` are **preserved** so the rival does not restart its route mid-corner.
-   - Only if `lastTail` was clipped out are `planEnd, lastChain, lastRawIds, lastTail` cleared.
-3. **`main.lua:onVehicleMapmgrUpdate(id)`** (`main.lua:504-507`) fires when the vehicle VM finishes loading the new `mapmgr.mapData` and calls `r.onMapUpdate(id)` (`rival.lua:1864-1869`):
-   - Increments `mapSwaps` and sets `driveTimer = M.DRIVE_INTERVAL_S` so `steer()` runs on the next frame instead of waiting up to 1 s.
+2. **`main.lua:onBeamNGEarthContentChanged(info)`** (`main.lua:497-502`) sees `info.kinds.graph` and calls `r.graphChanged()` (`rival.lua:2008-2017`):
+   - **Custom AI skip**: returns immediately when `customDriver` is active, because `earthRallyDriver.setPath` stores raw world `(x, y, z)` coordinates that stay valid across non-rebase tile reloads (true rebases still clear everything in `onRebasing()`/`rebased()`).
+   - **Stock AI tail-preservation check**: checks whether `lastTail` still exists in `map.getMap().nodes`. If `lastTail` is still present, `planEnd` and `lastChain` are **preserved**; only if `lastTail` was clipped out are `planEnd, lastChain, lastRawIds, lastTail` cleared.
+3. **`main.lua:onVehicleMapmgrUpdate(id)`** (`main.lua:504-507`) fires when the vehicle VM finishes loading the new `mapmgr.mapData` and calls `r.onMapUpdate(id)` (`rival.lua:1953-1962`):
+   - Increments `mapSwaps`; for **Stock AI only** (`not customDriver`), sets `driveTimer = M.DRIVE_INTERVAL_S` so `steer()` runs on the next frame instead of waiting up to 1 s.
    - Because BeamNG's stock AI drops `currentRoute` when `mapData` changes, the immediate heartbeat (`_earthRallyMap ~= md`) re-binds `ai.driveUsingPath` with the trimmed `lastChain` on the very next frame (or performs a full replan if `graphChanged()` cleared `planEnd`).
 4. **Racing-Line Map-Hold (`_earthRallyRLHold`, `rival.lua:1096-1102`)**: When stock AI + `racingLine` is active, vehicle Lua wraps `mapmgr.setMap` so incoming graph swaps are deferred into `_earthRallyDeferredSerial` while synthetic `__erl*` racing-line nodes are live. `RL_RELEASE_CMD` flushes the deferred serial on rebase, respawn, toggle-off, or despawn.
 
