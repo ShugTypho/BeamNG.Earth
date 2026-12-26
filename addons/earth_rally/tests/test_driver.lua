@@ -580,6 +580,23 @@ do
     string.format('live tarmac->gravel mu drop rebuilds speeds and brakes without new setPath (tarmac=%.2f -> gravel=%.2f)',
       brakeOnTarmac, brakeOnGravel))
 
+  -- 18. Transient tarmac mu dip (e.g. 1.55 -> 1.47 during a 190 km/h replan) is filtered by muSmooth
+  --     and must NOT trigger a phantom full-brake jab on a fast sweeper.
+  local flatSweeper = makeArcPath(230, 80, 120, 5)
+  driver.setActive(false)
+  driver.setActive(true)
+  driver.setParams({ aggression = 1.0, speedCap = 70, avoidCars = false })
+  car = { x = 0, y = 70, heading = 0, v = 49.0, yawRate = 0, mu = 1.55, L = 2.6, maxSteer = 0.56 }
+  dynVel = makeVec3(0, 49.0, 0)
+  driver.setPath(flatSweeper)
+  for _ = 1, 5 do driver.updateGFX(0.02) end
+  -- Simulate a brief 5% contact-patch dip right as setPath replans
+  car.mu = 1.47
+  driver.setPath(flatSweeper)
+  driver.updateGFX(0.02)
+  check(lastCmd.brake < 0.05,
+    string.format('transient 5%% tarmac mu dip on replan does not trigger phantom braking (brk=%.2f)', lastCmd.brake))
+
   _G.obj.getVelocity = origGetVel
 end
 

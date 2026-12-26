@@ -35,7 +35,9 @@ local PATH_TTL_S = 8.0         -- expire stale paths if GE stops heartbeating/up
 local OBSTACLE_TTL_S = 1.5     -- expire stale GE obstacle snapshots (s)
 local TELEMETRY_INTERVAL_S = 0.25 -- vehicle->GE push interval ONLY when Watch AI logging is active
 local MU_POLL_INTERVAL_S = 0.25 -- live surface friction check interval (s) for tarmac/gravel/ice transitions
-local MU_REBUILD_REL = 0.10     -- rebuild speed profile when live mu shifts by >= 10%
+local MU_REBUILD_REL = 0.10     -- rebuild speed profile when smoothed mu shifts by >= 10%
+local MU_EMA_TAU = 1.5          -- slow EMA time constant (s) to filter transient tire-load mu dips on tarmac
+local MU_SNAP_REL = 0.20        -- snap muSmooth immediately on real surface changes (>= 20%, e.g. tarmac <-> gravel)
 
 local active = false
 local telemetryEnabled = false
@@ -51,6 +53,7 @@ local vehicleMass = nil        -- total spawn mass (kg) from v.data.nodes
 local aeroDownCoef = 0.0       -- learned C_L / m (1/m): aero downforce accel = aeroDownCoef * v^2
 local muLogged = false
 local lastMu = 1.0
+local muSmooth = nil
 local muPollTimer = 0.0
 local lastSteer = 0.0
 local betaEma = 0.0
@@ -228,17 +231,32 @@ local function updateOnlineCalibration(speed, up, steerStep)
   end
 end
 
+local function readRawMu()
+  local raw = (obj and obj.getStaticFrictionCoef and obj:getStaticFrictionCoef()) or nil
+  if type(raw) ~= 'number' or raw ~= raw or raw <= 0 then return nil end
+  return clamp(raw, 0.08, 2.5)
+end
+
+local function updateMuSmooth(dt)
+  local raw = readRawMu()
+  if not raw then return muSmooth or 1.0 end
+  if not muSmooth then
+    muSmooth = raw
+  elseif math.abs(raw - muSmooth) >= muSmooth * MU_SNAP_REL then
+    muSmooth = raw
+  elseif dt and dt > 0 then
+    local alpha = clamp(dt / MU_EMA_TAU, 0.0, 1.0)
+    muSmooth = muSmooth + alpha * (raw - muSmooth)
+  end
+  return muSmooth
+end
+
 -- Compute forward-backward friction-circle target speeds along `path` using the car's live tire grip.
 local function rebuildSpeeds()
   if not path or #path < 2 then return end
   if not wheelBaseMeasured then measureVehicleGeometry() end
   local n = #path
-  local mu = (obj and obj.getStaticFrictionCoef and obj:getStaticFrictionCoef()) or nil
-  if type(mu) ~= 'number' or mu ~= mu or mu <= 0 then
-    mu = 1.0
-  else
-    mu = clamp(mu, 0.08, 2.5)
-  end
+  local mu = updateMuSmooth(0)
   local skill = clamp(params.aggression or 1.0, SKILL_MIN, SKILL_MAX)
   lastMu = mu
   local aLat = mu * G * BASE_GRIP * skill
@@ -256,7 +274,7 @@ local function rebuildSpeeds()
   currentABrk = math.max(0.8, aBrk)
   local skillFrac = (skill - SKILL_MIN) / (SKILL_MAX - SKILL_MIN)
   currentThrottleCap = THROTTLE_CAP_MIN + (1.0 - THROTTLE_CAP_MIN) * skillFrac
-  local aAcc = math.min(aLat * 0.65, 7.5) * currentThrottleCap
+  local aAcc = math.min(aLat * 1.10, 14.0) * currentThrottleCap
   local topV = math.max(5.0, math.min(params.speedCap or 200.0, 80.0))
   local top2 = topV * topV
 
@@ -580,16 +598,13 @@ function M.updateGFX(dt)
   end
   if not wheelBaseMeasured then measureVehicleGeometry() end
 
-  -- Poll live surface friction so tarmac <-> gravel/ice transitions immediately rebuild the speed profile.
+  -- Update smoothed surface friction and rebuild speed profile on real surface transitions.
+  local curMu = updateMuSmooth(dt)
   muPollTimer = muPollTimer + dt
   if muPollTimer >= MU_POLL_INTERVAL_S then
     muPollTimer = 0.0
-    local curMu = obj and obj.getStaticFrictionCoef and obj:getStaticFrictionCoef() or nil
-    if type(curMu) == 'number' and curMu == curMu and curMu > 0 then
-      curMu = clamp(curMu, 0.08, 2.5)
-      if math.abs(curMu - lastMu) >= lastMu * MU_REBUILD_REL then
-        rebuildSpeeds()
-      end
+    if math.abs(curMu - lastMu) >= lastMu * MU_REBUILD_REL then
+      rebuildSpeeds()
     end
   end
 
@@ -790,6 +805,7 @@ function M.setActive(on)
     maxSteerRad = MAX_STEER_RAD
     aeroDownCoef = 0.0
     muLogged = false
+    muSmooth = nil
     muPollTimer = 0.0
   else
     driveCar(0, 0, 0, 0)
@@ -827,6 +843,7 @@ function M.onExtensionLoaded()
   obstacles = nil
   lastSteer = 0.0
   betaEma = 0.0
+  muSmooth = nil
   muPollTimer = 0.0
   wheelBaseMeasured = false
 end
@@ -838,6 +855,7 @@ end
 function M.onReset()
   lastSteer = 0.0
   betaEma = 0.0
+  muSmooth = nil
   muPollTimer = 0.0
   curIdx = 1
   needFullSearch = true
