@@ -14,7 +14,7 @@ local SKILL_MIN = 0.60         -- lowest Custom AI difficulty multiplier (Easy)
 local SKILL_MAX = 1.00         -- highest Custom AI difficulty multiplier (Pro; no Alien until headroom proven)
 local THROTTLE_CAP_MIN = 0.75  -- pedal throttle ceiling at SKILL_MIN (scales linearly to 1.0 at SKILL_MAX)
 local MAX_STEER_RAD = 0.56     -- default front-wheel lock angle (rad, ~32 deg; refined online via nodeVecPlanarCosRightForward)
-local STEER_RATE_LIMIT = 4.5   -- normalized steer units / sec (prevents high-speed chatter)
+local STEER_RATE_LIMIT = 8.0   -- normalized steer units / sec (chatter guard above FILTER_AI's 4.0*rateMult smoother)
 local K_CTE = 2.4              -- Stanley cross-track gain
 local V_SOFT = 6.0             -- Stanley low-speed softening (m/s)
 local K_FRONT_SLIP = 0.0082    -- nominal front-axle slip compliance (rad / (m/s^2), ~4.6 deg/g on tarmac; scaled by wF and 1/mu)
@@ -617,13 +617,15 @@ function M.updateGFX(dt)
   -- Heading error (positive when path tangent points to the RIGHT of car heading).
   local psiE = math.atan2(tx * rx + ty * ry, tx * fx + ty * fy)
 
-  -- Look ahead slightly for curvature feedforward (compensates actuator/tire lag).
-  local curvLead = clamp(speed * LOOK_CURV_T, 2.0, 10.0)
+  -- Local curvature at front axle for yaw-rate feedback (no premature turn-in/exit kick),
+  -- plus previewed curvature ahead for front-axle slip feedforward (compensates actuator/tire lag).
+  local kHere, vHere = sampleAtS(curIdx, sAt)
+  local curvLead = clamp(speed * LOOK_CURV_T, 2.0, 16.0)
   local kRef, _ = sampleAtS(curIdx, sAt + curvLead)
 
   -- Rightward yaw rate (BeamNG obj:getYawAngularVelocity() is already positive for RIGHT/CW turns).
   local yawRight = obj.getYawAngularVelocity and obj:getYawAngularVelocity() or 0.0
-  local yawPath = speed * kRef
+  local yawPath = speed * kHere
 
   -- High-passed body slip angle: removes steady-state cornering attitude (e.g. gravel slip)
   -- so steady cornering has zero countersteer bias while snap-oversteer transients are still caught.
@@ -660,7 +662,6 @@ function M.updateGFX(dt)
 
   -- Longitudinal speed tracking with planned-deceleration feedforward + braking lookahead.
   local spdLead = math.max(4.0, speed * LOOK_SPEED_T)
-  local _, vHere = sampleAtS(curIdx, sAt)
   local _, vTarget = sampleAtS(curIdx, sAt + spdLead)
   if avoidCap and avoidCap < vTarget then vTarget = avoidCap end
   if params.speedCap and params.speedCap < vTarget then vTarget = params.speedCap end

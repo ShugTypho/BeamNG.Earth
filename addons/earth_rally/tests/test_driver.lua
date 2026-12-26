@@ -513,6 +513,29 @@ do
   check(math.abs(steerSteady) < 0.01, string.format('steady body slip has zero static K_BETA bias (got %.4f)', steerSteady))
   check(steerSpike < steerSteady - 0.03, string.format('sudden oversteer slip spike triggers countersteer (%.4f -> %.4f)', steerSteady, steerSpike))
 
+  -- 15. Local yaw-rate feedback (no premature Term-5 turn-in kick before curve start):
+  --     On a straight 0.15 s before an R=25 m curve at 15 m/s (kHere=0, kRef=0.04, yawRight=0),
+  --     commanded steer should equal alphaFrontFF (~4.2 deg), not alphaFrontFF + K_YAW*v*kRef (~9.0 deg).
+  local straightToCurve = {}
+  for y = 0, 130, 1 do
+    local k = y >= 100 and (1 / 25.0) or 0.0
+    straightToCurve[#straightToCurve + 1] = 0
+    straightToCurve[#straightToCurve + 1] = y
+    straightToCurve[#straightToCurve + 1] = 0
+    straightToCurve[#straightToCurve + 1] = k
+    straightToCurve[#straightToCurve + 1] = 3.5
+    straightToCurve[#straightToCurve + 1] = 3.5
+  end
+  driver.setActive(false)
+  driver.setActive(true)
+  car = { x = 0, y = 96.5, heading = 0, v = 15, yawRate = 0, mu = 1.4, L = 2.6, maxSteer = 0.56 }
+  dynVel = makeVec3(0, 15, 0)
+  driver.setPath(straightToCurve)
+  driver.updateGFX(1.0)
+  local preEntryDeg = math.deg(lastCmd.steering * 0.56)
+  check(preEntryDeg > 3.0 and preEntryDeg < 5.5,
+    string.format('pre-entry straight applies smooth alphaFrontFF (~4.2 deg) without Term-5 kick (got %.2f deg)', preEntryDeg))
+
   _G.obj.getVelocity = origGetVel
 end
 
