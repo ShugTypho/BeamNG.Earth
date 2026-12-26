@@ -536,6 +536,50 @@ do
   check(preEntryDeg > 3.0 and preEntryDeg < 5.5,
     string.format('pre-entry straight applies smooth alphaFrontFF (~4.2 deg) without Term-5 kick (got %.2f deg)', preEntryDeg))
 
+  -- 16. Midpoint friction-circle speed profile (D1): a sharp hairpin apex does NOT freeze flanking stations
+  --     at apex minimum speed; car accelerates immediately past the apex (higher throttle/speed at apex + 5 m).
+  local sharpHP = {}
+  for s = 0, 200, 5 do
+    local k = 0.08 * math.exp(-0.5 * ((s - 100) / 6.0) ^ 2)
+    sharpHP[#sharpHP + 1] = 0
+    sharpHP[#sharpHP + 1] = s
+    sharpHP[#sharpHP + 1] = 0
+    sharpHP[#sharpHP + 1] = k
+    sharpHP[#sharpHP + 1] = 3.5
+    sharpHP[#sharpHP + 1] = 3.5
+  end
+  driver.setActive(false)
+  driver.setActive(true)
+  driver.setParams({ aggression = 1.0, speedCap = 60, avoidCars = false })
+  local apexV = math.sqrt(1.56 * 9.81 * 0.70 / 0.08) -- ~11.57 m/s
+  car = { x = 0, y = 100.0 - 1.3, heading = 0, v = apexV, yawRate = 0, mu = 1.56, L = 2.6, maxSteer = 0.56 }
+  dynVel = makeVec3(0, apexV, 0)
+  driver.setPath(sharpHP)
+  driver.updateGFX(0.02)
+  -- With midpoint gripLeft, vTarget at sAt + 4 m (>100 m) exceeds apexV so driver commands positive throttle > 0.35.
+  -- With the old endpoint zero-grip plateau, vTarget was frozen at apexV (throttle ~0.15).
+  check(lastCmd.throttle > 0.35,
+    string.format('midpoint friction circle avoids apex zero-grip plateau and accelerates on exit (thr=%.2f)', lastCmd.throttle))
+
+  -- 17. Live surface mu transition (D2 part 1): crossing from tarmac (mu=1.56) onto gravel (mu=0.65)
+  --     without a new setPath triggers rebuildSpeeds() within 0.3 s and applies braking for upcoming corner.
+  local flatR25 = makeArcPath(25, 120, 60, 5)
+  driver.setActive(false)
+  driver.setActive(true)
+  driver.setParams({ aggression = 1.0, speedCap = 60, avoidCars = false })
+  car = { x = 0, y = 70, heading = 0, v = 26, yawRate = 0, mu = 1.56, L = 2.6, maxSteer = 0.56 }
+  dynVel = makeVec3(0, 26, 0)
+  driver.setPath(flatR25)
+  driver.updateGFX(0.02)
+  local brakeOnTarmac = lastCmd.brake
+  -- Cross onto gravel (mu drops from 1.56 -> 0.65) with NO new setPath call
+  car.mu = 0.65
+  for _ = 1, 15 do driver.updateGFX(0.02) end -- 0.30 s >= MU_POLL_INTERVAL_S (0.25 s)
+  local brakeOnGravel = lastCmd.brake
+  check(brakeOnTarmac < 0.05 and brakeOnGravel > 0.35,
+    string.format('live tarmac->gravel mu drop rebuilds speeds and brakes without new setPath (tarmac=%.2f -> gravel=%.2f)',
+      brakeOnTarmac, brakeOnGravel))
+
   _G.obj.getVelocity = origGetVel
 end
 

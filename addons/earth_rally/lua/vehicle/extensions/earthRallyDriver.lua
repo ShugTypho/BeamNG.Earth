@@ -34,6 +34,8 @@ local AVOID_STOP_GAP = 7.5     -- bumper-to-bumper safety gap for stopped cars (
 local PATH_TTL_S = 8.0         -- expire stale paths if GE stops heartbeating/updating (s)
 local OBSTACLE_TTL_S = 1.5     -- expire stale GE obstacle snapshots (s)
 local TELEMETRY_INTERVAL_S = 0.25 -- vehicle->GE push interval ONLY when Watch AI logging is active
+local MU_POLL_INTERVAL_S = 0.25 -- live surface friction check interval (s) for tarmac/gravel/ice transitions
+local MU_REBUILD_REL = 0.10     -- rebuild speed profile when live mu shifts by >= 10%
 
 local active = false
 local telemetryEnabled = false
@@ -49,6 +51,7 @@ local vehicleMass = nil        -- total spawn mass (kg) from v.data.nodes
 local aeroDownCoef = 0.0       -- learned C_L / m (1/m): aero downforce accel = aeroDownCoef * v^2
 local muLogged = false
 local lastMu = 1.0
+local muPollTimer = 0.0
 local lastSteer = 0.0
 local betaEma = 0.0
 local curIdx = 1
@@ -331,8 +334,10 @@ local function rebuildSpeeds()
     end
   end
 
-  local function gripLeft(i, w2)
-    local u = w2 * math.abs(path[i].k or 0) / math.max(aLat, 1.0)
+  -- Segment midpoint curvature avoids a zero-grip plateau on the two segments flanking a sharp apex.
+  local function gripLeftMid(i, w2)
+    local kMid = 0.5 * (math.abs(path[i].k or 0) + math.abs(path[i + 1].k or 0))
+    local u = w2 * kMid / math.max(aLat, 1.0)
     return math.sqrt(math.max(0.0, 1.0 - u * u))
   end
 
@@ -340,7 +345,7 @@ local function rebuildSpeeds()
   -- Downhill (sinTheta < 0) reduces net braking decel by |G * sinTheta|; uphill gets a modest capped bonus.
   for i = n - 1, 1, -1 do
     local ds = math.max(0.1, path[i + 1].s - path[i].s)
-    local bBase = aBrk * gripLeft(i + 1, v2[i + 1])
+    local bBase = aBrk * gripLeftMid(i, v2[i + 1])
     local sGrade = sinTheta[i]
     local b = bBase
     if sGrade < 0.0 then
@@ -354,7 +359,7 @@ local function rebuildSpeeds()
   -- Forward acceleration pass inside friction circle, accounting for road grade.
   for i = 1, n - 1 do
     local ds = math.max(0.1, path[i + 1].s - path[i].s)
-    local aBase = aAcc * math.max(0.05, 1.0 - v2[i] / top2) * gripLeft(i, v2[i])
+    local aBase = aAcc * math.max(0.05, 1.0 - v2[i] / top2) * gripLeftMid(i, v2[i])
     local sGrade = sinTheta[i]
     local a = aBase
     if sGrade > 0.0 then
@@ -575,6 +580,19 @@ function M.updateGFX(dt)
   end
   if not wheelBaseMeasured then measureVehicleGeometry() end
 
+  -- Poll live surface friction so tarmac <-> gravel/ice transitions immediately rebuild the speed profile.
+  muPollTimer = muPollTimer + dt
+  if muPollTimer >= MU_POLL_INTERVAL_S then
+    muPollTimer = 0.0
+    local curMu = obj and obj.getStaticFrictionCoef and obj:getStaticFrictionCoef() or nil
+    if type(curMu) == 'number' and curMu == curMu and curMu > 0 then
+      curMu = clamp(curMu, 0.08, 2.5)
+      if math.abs(curMu - lastMu) >= lastMu * MU_REBUILD_REL then
+        rebuildSpeeds()
+      end
+    end
+  end
+
   local pos = obj.getFrontPosition and obj:getFrontPosition() or obj:getPosition()
   local vel = obj:getVelocity()
   local dir = obj:getDirectionVector()
@@ -716,6 +734,7 @@ function M.setPath(flat)
   curIdx = 1
   needFullSearch = true
   pathAge = 0.0
+  muPollTimer = 0.0
   rebuildSpeeds()
 end
 
@@ -771,6 +790,7 @@ function M.setActive(on)
     maxSteerRad = MAX_STEER_RAD
     aeroDownCoef = 0.0
     muLogged = false
+    muPollTimer = 0.0
   else
     driveCar(0, 0, 0, 0)
     if savedGearboxMode ~= nil and controller and controller.mainController and controller.mainController.setGearboxMode then
@@ -807,6 +827,7 @@ function M.onExtensionLoaded()
   obstacles = nil
   lastSteer = 0.0
   betaEma = 0.0
+  muPollTimer = 0.0
   wheelBaseMeasured = false
 end
 
@@ -817,6 +838,7 @@ end
 function M.onReset()
   lastSteer = 0.0
   betaEma = 0.0
+  muPollTimer = 0.0
   curIdx = 1
   needFullSearch = true
   wheelBaseMeasured = false
