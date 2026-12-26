@@ -266,20 +266,22 @@ function M.qssTime(st, nx, ny, alpha, entrySpeed, prof)
   if entrySpeed and entrySpeed > 1 then
     v2[1] = math.min(v2[1], entrySpeed * entrySpeed)
   end
-  local function gripLeft(i, w2)
-    local u = w2 * kap[i] / lat
+  -- Segment midpoint curvature matches earthRallyDriver.lua and avoids a zero-grip plateau around sharp apexes.
+  local function gripLeftMid(i, w2)
+    local kMid = 0.5 * (kap[i] + kap[i + 1])
+    local u = w2 * kMid / lat
     return math.sqrt(math.max(0, 1 - u * u))
   end
   for i = 1, n - 1 do
-    local a = acc * math.max(0, 1 - v2[i] / top2) * gripLeft(i, v2[i])
+    local a = acc * math.max(0, 1 - v2[i] / top2) * gripLeftMid(i, v2[i])
     v2[i + 1] = math.min(v2[i + 1], v2[i] + 2 * ds[i] * a)
   end
   for i = n - 1, 1, -1 do
-    local b = brk * gripLeft(i + 1, v2[i + 1])
+    local b = brk * gripLeftMid(i, v2[i + 1])
     v2[i] = math.min(v2[i], v2[i + 1] + 2 * ds[i] * b)
   end
   for i = 1, n - 1 do
-    local a = acc * math.max(0, 1 - v2[i] / top2) * gripLeft(i, v2[i])
+    local a = acc * math.max(0, 1 - v2[i] / top2) * gripLeftMid(i, v2[i])
     v2[i + 1] = math.min(v2[i + 1], v2[i] + 2 * ds[i] * a)
   end
   local t = 0
