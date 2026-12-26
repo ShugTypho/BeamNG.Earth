@@ -395,6 +395,127 @@ _G.obj.calcCenterOfGravityRel = nil
 _G.obj.calcTotalAeroForces = nil
 _G.v = nil
 
+-- 12. Kinematic Ackermann non-double-counting: on an R=10 m circle (L=2.6 m) with front axle on path
+--     and nose pointing outside tangent by arcsin(L/R) = 15.07 deg, commanded steer must match ~15.1 deg (not ~29.6 deg).
+do
+  local R, L = 10.0, 2.6
+  local flatC = {}
+  local nPts = 720
+  for i = 0, nPts do
+    local a = 2 * math.pi * i / nPts
+    -- CW circle centered at (R, 0), starting at (0, 0) heading +y (heading = 0)
+    flatC[#flatC + 1] = R * (1 - math.cos(a))
+    flatC[#flatC + 1] = R * math.sin(a)
+    flatC[#flatC + 1] = 0
+    flatC[#flatC + 1] = 1 / R
+    flatC[#flatC + 1] = 3.5
+    flatC[#flatC + 1] = 3.5
+  end
+  local psiKin = math.asin(L / R) -- 15.07 deg; nose points LEFT (-heading) of +y tangent
+  driver.setActive(false)
+  driver.setActive(true)
+  driver.setParams({ aggression = 1.0, speedCap = 60, avoidCars = false })
+  car = {
+    x = -math.sin(-psiKin) * (L * 0.5),
+    y = -math.cos(-psiKin) * (L * 0.5),
+    heading = -psiKin,
+    v = 0.2,
+    yawRate = 0.2 / R,
+    mu = 1.4,
+    L = L,
+    maxSteer = 0.56,
+  }
+  driver.setPath(flatC)
+  driver.updateGFX(1.0)
+  local cmdDeg = math.deg(lastCmd.steering * 0.56)
+  check(math.abs(cmdDeg - math.deg(psiKin)) < 1.0,
+    string.format('R10 kinematic hairpin commands ~15.1 deg without double-counting Ackermann (got %.2f deg)', cmdDeg))
+end
+
+-- 13. Closed-loop dynamic bicycle steady-state tracking (m=1400 kg, lf=lr=1.3 m) across tarmac hairpin,
+--     tarmac fast sweeper, and gravel corner: steady-state |eY| stays < 0.15 m (inside 0.25 m raceline margin).
+do
+  local origGetVel = _G.obj.getVelocity
+  local dynVel = makeVec3(0, 0, 0)
+  _G.obj.getVelocity = function() return dynVel end
+
+  local function runDynamicCircle(vTgt, R, Cf, Cr, muPatch)
+    local m, lf, lr, Iz, dt = 1400.0, 1.3, 1.3, 2400.0, 0.005
+    local nPts = math.max(360, math.floor(2 * math.pi * R / 0.5 + 0.5))
+    local nLaps = math.max(5, math.ceil(vTgt * 10.0 / (2 * math.pi * R)) + 2)
+    local flatC = {}
+    for i = 0, nPts * nLaps do
+      local a = 2 * math.pi * i / nPts
+      flatC[#flatC + 1] = R * (1 - math.cos(a))
+      flatC[#flatC + 1] = R * math.sin(a)
+      flatC[#flatC + 1] = 0
+      flatC[#flatC + 1] = 1 / R
+      flatC[#flatC + 1] = 3.5
+      flatC[#flatC + 1] = 3.5
+    end
+    car = { x = 0, y = 0, heading = 0, v = vTgt, yawRate = vTgt / R, mu = muPatch, L = lf + lr, maxSteer = 0.56 }
+    driver.setActive(false)
+    driver.setActive(true)
+    driver.setParams({ aggression = 1.0, speedCap = 80, avoidCars = false })
+    driver.setPath(flatC)
+
+    local vr, rr = 0.0, vTgt / R
+    local sumEy, cnt = 0.0, 0
+    for step = 1, 1600 do
+      local fx, fy = math.sin(car.heading), math.cos(car.heading)
+      local rx, ry = fy, -fx
+      dynVel = makeVec3(vTgt * fx + vr * rx, vTgt * fy + vr * ry, 0)
+      car.yawRate = rr
+      if step % 40 == 0 then driver.heartbeat() end
+      driver.updateGFX(dt)
+      local delta = lastCmd.steering * car.maxSteer
+      local af = delta - math.atan2(vr + lf * rr, vTgt)
+      local ar = -math.atan2(vr - lr * rr, vTgt)
+      local Fyf, Fyr = Cf * af, Cr * ar
+      vr = vr + ((Fyf * math.cos(delta) + Fyr) / m - vTgt * rr) * dt
+      rr = rr + ((lf * Fyf * math.cos(delta) - lr * Fyr) / Iz) * dt
+      car.heading = car.heading + rr * dt
+      local fx2, fy2 = math.sin(car.heading), math.cos(car.heading)
+      local rx2, ry2 = fy2, -fx2
+      car.x = car.x + (vTgt * fx2 + vr * rx2) * dt
+      car.y = car.y + (vTgt * fy2 + vr * ry2) * dt
+      if step >= 1200 then
+        local xf, yf = car.x + lf * fx2, car.y + lf * fy2
+        local rad = math.sqrt((xf - R) ^ 2 + yf ^ 2)
+        sumEy = sumEy + (rad - R)
+        cnt = cnt + 1
+      end
+    end
+    return sumEy / cnt
+  end
+
+  local eyHairpin = runDynamicCircle(10.0, 11.1, 85000.0, 105000.0, 1.40)
+  local eySweeper = runDynamicCircle(35.0, 125.0, 85000.0, 105000.0, 1.40)
+  local eyGravel  = runDynamicCircle(22.0, 75.0,  35000.0, 30000.0,  0.60)
+  check(math.abs(eyHairpin) < 0.15, string.format('dynamic tarmac hairpin steady |eY| < 0.15 m (got %+.3f m)', eyHairpin))
+  check(math.abs(eySweeper) < 0.15, string.format('dynamic tarmac sweeper steady |eY| < 0.15 m (got %+.3f m)', eySweeper))
+  check(math.abs(eyGravel) < 0.15,  string.format('dynamic gravel corner steady |eY| < 0.15 m (got %+.3f m)', eyGravel))
+
+  -- 14. High-passed K_BETA: steady body slip produces zero static countersteer, while a sudden oversteer
+  --     slip spike triggers countersteer (negative steer delta on a right-hand oversteer slide).
+  driver.setActive(false)
+  driver.setActive(true)
+  driver.setPath(wideStraight)
+  car = { x = 0, y = 20, heading = 0, v = 25, yawRate = 0, mu = 1.4, L = 2.6, maxSteer = 0.56 }
+  -- Settle steady -6 deg body slip (vLat < 0) for 4 seconds
+  dynVel = makeVec3(-25 * math.tan(math.rad(6.0)), 25, 0)
+  for _ = 1, 200 do driver.updateGFX(0.02) end
+  local steerSteady = lastCmd.steering
+  -- Sudden snap-oversteer spike to -14 deg (additional -8 deg transient)
+  dynVel = makeVec3(-25 * math.tan(math.rad(14.0)), 25, 0)
+  driver.updateGFX(0.02)
+  local steerSpike = lastCmd.steering
+  check(math.abs(steerSteady) < 0.01, string.format('steady body slip has zero static K_BETA bias (got %.4f)', steerSteady))
+  check(steerSpike < steerSteady - 0.03, string.format('sudden oversteer slip spike triggers countersteer (%.4f -> %.4f)', steerSteady, steerSpike))
+
+  _G.obj.getVelocity = origGetVel
+end
+
 driver.setActive(false)
 print(string.format('earth rally driver: %d passed, %d failed', passed, failed))
 os.exit(failed == 0 and 0 or 1)

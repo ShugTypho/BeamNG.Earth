@@ -1,8 +1,8 @@
 -- Custom high-speed racing-line controller for BeamNG.Earth Rally.
 -- Replaces stock ai.lua when Custom AI is enabled: tracks raceline.lua's 3D trajectory directly
--- using an augmented high-speed Stanley controller (Stanley + curvature feedforward + understeer
--- gradient + yaw-rate & slip-angle damping) and a vehicle-side forward-backward friction-circle
--- speed planner scaled by the car's real static friction coefficient.
+-- using an augmented high-speed Stanley controller (front-axle Stanley + front-axle slip
+-- feedforward + yaw-rate & transient slip-angle damping) and a vehicle-side forward-backward
+-- friction-circle speed planner scaled by the car's real static friction coefficient.
 -- Sends commands with source = 'ai' so earthRallyAssist.lua (per-axle threshold braking & TC)
 -- composes cleanly on top with zero physics hacks.
 
@@ -17,11 +17,13 @@ local MAX_STEER_RAD = 0.56     -- default front-wheel lock angle (rad, ~32 deg; 
 local STEER_RATE_LIMIT = 4.5   -- normalized steer units / sec (prevents high-speed chatter)
 local K_CTE = 2.4              -- Stanley cross-track gain
 local V_SOFT = 6.0             -- Stanley low-speed softening (m/s)
-local K_US = 0.0012            -- default understeer gradient compensation (rad / (m/s^2); refined from wF at spawn)
+local K_FRONT_SLIP = 0.0082    -- nominal front-axle slip compliance (rad / (m/s^2), ~4.6 deg/g on tarmac; scaled by wF and 1/mu)
+local MU_SLIP_REF = 1.40       -- reference contact-patch static friction coef for K_FRONT_SLIP (tarmac ~1.4-1.5, gravel ~0.6-0.9)
 local SSF_SAFETY = 0.80        -- keep lateral accel <= 80% of Static Stability Factor T/(2*hCG) to prevent tall-vehicle rollovers
 local K_YAW = 0.14             -- yaw-rate damping gain (rad / (rad/s))
-local K_BETA = 0.30            -- excess body slip-angle countersteer gain (only past deadzone)
-local BETA_DEADZONE = math.rad(2.5) -- ignore small cornering slip <= 2.5 deg; catch oversteer early
+local K_BETA = 0.30            -- transient excess body slip-angle countersteer gain (high-passed, zero steady-state bias)
+local BETA_DEADZONE = math.rad(2.0) -- ignore small slip transients <= 2.0 deg; catch snap oversteer early
+local BETA_HP_TAU = 0.60       -- high-pass filter time constant (s) separating steady cornering slip from snap oversteer
 local LOOK_CURV_T = 0.18       -- curvature feedforward preview time (s)
 local LOOK_SPEED_T = 0.25      -- speed-profile braking preview time (s)
 local KP_THROTTLE = 0.45       -- throttle proportional gain (1 / (m/s))
@@ -41,13 +43,14 @@ local wheelBase = 2.6
 local wheelBaseMeasured = false
 local frontWheels = {}
 local rolloverALat = nil       -- optional lateral accel cap (m/s^2) from SSF = T/(2*hCG)
-local kUs = K_US               -- understeer gradient (rad / (m/s^2)), initialized from spawn weight distribution
+local kFrontBase = K_FRONT_SLIP -- front-axle slip compliance at MU_SLIP_REF (rad / (m/s^2)), initialized from spawn wF
 local maxSteerRad = MAX_STEER_RAD -- live-calibrated front-wheel lock angle (rad)
 local vehicleMass = nil        -- total spawn mass (kg) from v.data.nodes
 local aeroDownCoef = 0.0       -- learned C_L / m (1/m): aero downforce accel = aeroDownCoef * v^2
 local muLogged = false
 local lastMu = 1.0
 local lastSteer = 0.0
+local betaEma = 0.0
 local curIdx = 1
 local needFullSearch = true
 local currentABrk = 7.5
@@ -85,7 +88,7 @@ local function measureVehicleGeometry()
   wheelBaseMeasured = true
   frontWheels = {}
   rolloverALat = nil
-  kUs = K_US
+  kFrontBase = K_FRONT_SLIP
   vehicleMass = nil
 
   -- Sum spawn mass from JBeam node table (matches BeamNG input.lua / esc.lua).
@@ -171,7 +174,7 @@ local function measureVehicleGeometry()
       if span > 1.2 and span < 6.0 then
         local cogD = cog.x * dir.x + cog.y * dir.y + cog.z * dir.z
         local wF = clamp((cogD - minD) / span, 0.30, 0.70)
-        kUs = clamp(K_US + (wF - 0.50) * 0.004, 0.0004, 0.0025)
+        kFrontBase = clamp(K_FRONT_SLIP * (wF / 0.50), 0.0045, 0.0135)
       end
     end
   end
@@ -241,9 +244,10 @@ local function rebuildSpeeds()
   end
   if not muLogged and log then
     muLogged = true
+    local kFrontEff = kFrontBase * clamp(MU_SLIP_REF / math.max(mu, 0.45), 0.75, 2.4)
     log('I', 'earthRally', string.format(
-      'earthRallyDriver: rawMu=%.3f skill=%.2f aLat=%.2f m/s2 (%.2f g) ssfCap=%s kUs=%.4f aero=%.5f',
-      mu, skill, aLat, aLat / G, rolloverALat and string.format('%.2f', rolloverALat) or 'off', kUs, aeroDownCoef))
+      'earthRallyDriver: rawMu=%.3f skill=%.2f aLat=%.2f m/s2 (%.2f g) ssfCap=%s kF=%.4f aero=%.5f',
+      mu, skill, aLat, aLat / G, rolloverALat and string.format('%.2f', rolloverALat) or 'off', kFrontEff, aeroDownCoef))
   end
   local aBrk = aLat * 0.90
   currentABrk = math.max(0.8, aBrk)
@@ -621,20 +625,29 @@ function M.updateGFX(dt)
   local yawRight = obj.getYawAngularVelocity and obj:getYawAngularVelocity() or 0.0
   local yawPath = speed * kRef
 
-  -- Excess body slip angle: deadzoned at BETA_DEADZONE so normal cornering slip isn't fought.
+  -- High-passed body slip angle: removes steady-state cornering attitude (e.g. gravel slip)
+  -- so steady cornering has zero countersteer bias while snap-oversteer transients are still caught.
   local betaRight = speed > 5.0 and math.atan2(vLat, speed) or 0.0
+  local betaAlpha = clamp(dt / BETA_HP_TAU, 0.0, 1.0)
+  betaEma = betaEma + betaAlpha * (betaRight - betaEma)
+  local betaDyn = betaRight - betaEma
   local betaExcess = 0.0
-  if betaRight > BETA_DEADZONE then
-    betaExcess = betaRight - BETA_DEADZONE
-  elseif betaRight < -BETA_DEADZONE then
-    betaExcess = betaRight + BETA_DEADZONE
+  if betaDyn > BETA_DEADZONE then
+    betaExcess = betaDyn - BETA_DEADZONE
+  elseif betaDyn < -BETA_DEADZONE then
+    betaExcess = betaDyn + BETA_DEADZONE
   end
+
+  -- Front-axle Stanley psiE already equals L*k - alpha_r in steady state, so delta_req = psiE + alpha_f.
+  -- Do NOT add kinematic Ackermann atan(L*kRef) (that double-counts L*k); only feed forward front-axle
+  -- tire slip compliance alpha_f = (m*l_r / (L*C_f)) * v^2 * kRef, scaled by 1/mu for loose surfaces.
+  local muScale = clamp(MU_SLIP_REF / math.max(lastMu, 0.45), 0.75, 2.4)
+  local alphaFrontFF = clamp(kFrontBase * muScale * speed * speed * kRef, -0.35, 0.35)
 
   -- Augmented high-speed racing Stanley control law (radians, positive = steer RIGHT).
   local delta = psiE
     + math.atan2(K_CTE * eY, speed + V_SOFT)
-    + math.atan(wheelBase * kRef)
-    + kUs * speed * speed * kRef
+    + alphaFrontFF
     + K_YAW * (yawPath - yawRight)
     + K_BETA * betaExcess
 
@@ -750,6 +763,7 @@ function M.setActive(on)
       end
     end
     lastSteer = 0.0
+    betaEma = 0.0
     curIdx = 1
     needFullSearch = true
     wheelBaseMeasured = false
@@ -765,6 +779,7 @@ function M.setActive(on)
     path = nil
     obstacles = nil
     lastSteer = 0.0
+    betaEma = 0.0
     telemetryEnabled = false
     telemetryTimer = 0.0
   end
@@ -790,6 +805,7 @@ function M.onExtensionLoaded()
   path = nil
   obstacles = nil
   lastSteer = 0.0
+  betaEma = 0.0
   wheelBaseMeasured = false
 end
 
@@ -799,6 +815,7 @@ end
 
 function M.onReset()
   lastSteer = 0.0
+  betaEma = 0.0
   curIdx = 1
   needFullSearch = true
   wheelBaseMeasured = false
