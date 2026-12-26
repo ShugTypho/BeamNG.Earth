@@ -354,7 +354,7 @@ function M.new()
     grace, stuckT, flipT, kick = 0, 0, 0, nil
     crashes, replanSeq, rlAppends, rlRestarts, mapSwaps, lastDiag, lastS, lastSpeed, lastVLat, lastRoadDist = 0, 0, 0, 0, 0, nil, 0, 0, 0, nil
     ext.packSlot, ext.packSize, ext.emptyChainCount = 1, 1, 0
-    ext.lastPosZ, ext.lastDamage, ext.driverState, ext.lastTrace, ext.telemetryActive = nil, 0, nil, nil, false
+    ext.lastPosZ, ext.lastDamage, ext.driverState, ext.lastTrace, ext.telemetryActive, ext.lastReplanS = nil, 0, nil, nil, false, nil
   end
   reset()
 
@@ -772,10 +772,40 @@ function M.new()
   -- Prefers BeamNG's map.getPath (Dijkstra on the main road, immune to dead-end turnouts), falls back to
   -- connected edge walking and then route sampling when the rival is off the graph.
   local function steer(a, obj, s, pos, speed, cap, playerSpeed)
-    local horizon = math.max(M.REPLAN_BELOW_M, (speed or 0) * 6)
     local activeEnd = (racingLine and rlCommittedEndS) or planEnd
     local stalled = (grace <= 0) and (speed or 0) < 3.0 and (not holding)
-    local needReplan = stalled or not activeEnd or (planEnd and planEnd < track.total and activeEnd - s <= horizon) or (not planEnd)
+    local needReplan
+    if customDriver then
+      -- Cap high-speed horizon so 190+ km/h sections don't spam 1-2 s replans, require >= 80 m spacing
+      -- for non-urgent replans near streamed tile edges, and defer eager replans while loaded in a corner.
+      local eagerHorizon = math.min(M.CHAIN_SPAN_M * 0.60, math.max(M.REPLAN_BELOW_M, (speed or 0) * 4.5))
+      local forcedHorizon = math.min(M.CHAIN_SPAN_M * 0.40, math.max(120.0, (speed or 0) * 3.0))
+      local runway = (planEnd and (planEnd - s)) or -1
+      local hasMore = planEnd and planEnd < track.total
+      if stalled or not planEnd then
+        needReplan = true
+      elseif hasMore and runway <= forcedHorizon then
+        needReplan = true
+      elseif hasMore and runway <= eagerHorizon and (s - (ext.lastReplanS or -1e9)) >= 80.0 then
+        local inCorner = trackKappaAt(track, s, 20) > 0.004
+        if not inCorner and obj.getVelocity and obj.getDirectionVector then
+          local vel, dir = obj:getVelocity(), obj:getDirectionVector()
+          if vel and dir then
+            local dl = math.sqrt(dir.x * dir.x + dir.y * dir.y)
+            if dl > 1e-4 then
+              local vLat = math.abs(vel.x * (dir.y / dl) - vel.y * (dir.x / dl))
+              if vLat > 1.0 then inCorner = true end
+            end
+          end
+        end
+        needReplan = not inCorner
+      else
+        needReplan = false
+      end
+    else
+      local horizon = math.max(M.REPLAN_BELOW_M, (speed or 0) * 6)
+      needReplan = stalled or not activeEnd or (planEnd and planEnd < track.total and activeEnd - s <= horizon) or (not planEnd)
+    end
     local src, nodeCount = 'keep', 0
     local rlAppendPts = nil
     local rlDoRestart = false
@@ -926,6 +956,7 @@ function M.new()
               skill, cap or M.UNLIMITED_SPEED, avoidCars and 'true' or 'false', debugDraw,
               ext.telemetryActive and 'true' or 'false', table.concat(flat, ',')))
             rlCommitted, rlCommittedEndS, rlForceStart = nil, nil, false
+            ext.lastReplanS = s
             if ext.telemetryActive and a.toGeo then
               local function r5(v) return math.floor(v * 100000 + 0.5) / 100000 end
               local function r2(v) return math.floor(v * 100 + 0.5) / 100 end
@@ -1916,10 +1947,13 @@ function M.new()
 
   -- The rival's vehicle VM received a new mapmgr.mapData (stock AI drops currentRoute on map swap):
   -- re-send the trimmed path on the next frame instead of waiting up to 1 s for the heartbeat.
+  -- Custom AI tracks raw world (x, y, z) coordinates from setPath, so non-rebase map swaps don't need a replan.
   function self.onMapUpdate(vehId)
     if id and vehId == id and state == 'racing' and not holding and respawnWait <= 0 then
       mapSwaps = mapSwaps + 1
-      driveTimer = M.DRIVE_INTERVAL_S
+      if not customDriver then
+        driveTimer = M.DRIVE_INTERVAL_S
+      end
     end
   end
 
@@ -1930,6 +1964,7 @@ function M.new()
     if staleCooldown > 0 then return end
     staleCooldown = 0.5
     planEnd, lastChain, lastRawIds, lastTail, rlCommitted, rlCommittedEndS, rlForceStart = nil, nil, nil, nil, nil, nil, true
+    ext.lastReplanS = nil
     if state == 'racing' and not holding and respawnWait <= 0 then
       driveTimer = M.DRIVE_INTERVAL_S
     end
@@ -1941,6 +1976,7 @@ function M.new()
   function self.onRebasing()
     prev, planEnd, lastChain, lastRawIds, lastTail, rlCommitted, rlCommittedEndS, rlForceStart, lastSpeedCap = nil, nil, nil, nil, nil, nil, nil, true, nil
     ext.emptyChainCount = 0
+    ext.lastReplanS = nil
     if customDriver and not wasRebasing then
       local obj = object()
       if obj then
@@ -1953,6 +1989,7 @@ function M.new()
   function self.rebased()
     prev, planEnd, lastChain, lastRawIds, lastTail, rlCommitted, rlCommittedEndS, rlForceStart, lastSpeedCap = nil, nil, nil, nil, nil, nil, nil, true, nil
     ext.emptyChainCount = 0
+    ext.lastReplanS = nil
     wasRebasing = false
     local obj = object()
     if obj then
@@ -1967,6 +2004,9 @@ function M.new()
     end
   end
   function self.graphChanged()
+    -- Custom AI tracks raw world (x, y, z) coordinates from setPath, so non-rebase tile reloads
+    -- never invalidate the active path (rebases still clear everything in onRebasing/rebased).
+    if customDriver then return end
     local mp = rawget(_G, 'map')
     local nodes = mp and mp.getMap and mp.getMap().nodes
     if not (lastTail and nodes and nodes[lastTail]) then
