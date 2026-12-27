@@ -229,5 +229,58 @@ T.check(not rally.start(), 'cannot restart Current GPS Route while already at de
 T.check(rally.select(1) and rally.select(0) and not rally.status().canTeleport,
   'switching stages clears stale adhocStage')
 
+-- Roster fallback when gameplay_vehiclePerformance is not loaded (freeroam)
+do
+  local roster = require('earthRally/roster')
+  local prevCV, prevPerf, prevExt = _G.core_vehicles, _G.gameplay_vehiclePerformance, _G.extensions
+  local loadedPerf = false
+  _G.gameplay_vehiclePerformance = nil
+  _G.extensions = { load = function(name) if name == 'gameplay_vehiclePerformance' then loadedPerf = true end end }
+  _G.core_vehicles = {
+    getModelList = function()
+      return {
+        models = {
+          { key = 'vivace', Type = 'Car', Name = 'Cherrier Vivace' },
+          { key = 'sunburst', Type = 'Car', Name = 'Hirochi Sunburst' },
+          { key = 'etk800', Type = 'Car', Name = 'ETK 800' },
+          { key = 'covet', Type = 'Car', Name = 'Ibishu Covet' },
+        },
+      }
+    end,
+    getModel = function(k)
+      local m = {
+        vivace = { model = { Name = 'Cherrier Vivace' }, configs = {
+          rally_asphalt = { key = 'rally_asphalt', Configuration = 'Rally Asphalt', ['Config Type'] = 'Factory', Power = 420, Weight = 1280 },
+        } },
+        sunburst = { model = { Name = 'Hirochi Sunburst' }, configs = {
+          rally_gravel = { key = 'rally_gravel', Configuration = 'Rally Gravel', ['Config Type'] = 'Factory', Power = 410, Weight = 1270 },
+          drag = { key = 'drag', Configuration = 'Drag', ['Config Type'] = 'Drag', Power = 900, Weight = 1200 },
+        } },
+        etk800 = { model = { Name = 'ETK 800' }, configs = {
+          ttsport = { key = 'ttsport', Configuration = 'ttSport', ['Config Type'] = 'Factory', Power = 470, Weight = 1480 },
+        } },
+        covet = { model = { Name = 'Ibishu Covet' }, configs = {
+          dx = { key = 'dx', Configuration = 'DX', ['Config Type'] = 'Factory', Power = 90, Weight = 980 },
+        } },
+      }
+      return m[k]
+    end,
+  }
+  local pVeh = { getID = function() return 10 end, JBeam = 'vivace', partConfig = 'vehicles/vivace/rally_asphalt.pc' }
+  local res = roster.pick(pVeh, 2, 'match')
+  T.check(loadedPerf, 'roster attempts to load gameplay_vehiclePerformance on demand')
+  T.check(res.playerClass == 'B' or res.playerClass == 'A', 'roster estimates player class from Power/Weight fallback')
+  T.check(#res.specs == 2 and res.specs[1].model ~= 'vivace' and res.specs[2].model ~= 'vivace'
+    and res.specs[1].model ~= res.specs[2].model,
+    'match mode picks distinct rival models without gameplay_vehiclePerformance')
+  local resD = roster.pick(pVeh, 1, 'D')
+  T.check(#resD.specs == 1 and resD.specs[1].model == 'covet', 'explicit class D picks low-PI car via fallback')
+  local customVeh = { getID = function() return 11 end, JBeam = 'vivace', partConfig = '{"parts":{}}' }
+  local resCustom = roster.pick(customVeh, 2, 'match')
+  T.check(#resCustom.specs == 2 and resCustom.specs[1].model ~= 'vivace' and resCustom.specs[2].model ~= 'vivace',
+    'match mode with serialized custom partConfig still picks distinct rivals')
+  _G.core_vehicles, _G.gameplay_vehiclePerformance, _G.extensions = prevCV, prevPerf, prevExt
+end
+
 print(string.format('earth rally: %d passed, %d failed', T.passed, T.failed))
 os.exit(T.failed == 0 and 0 or 1)

@@ -18,9 +18,10 @@ M.EDGE_RESUME_M = 120
 M.MAX_BEHIND_M = 350
 M.RESPAWN_BEHIND_M = 30
 M.RESPAWN_MAX_SPEED = 25
+M.RESPAWN_SPEED_SCALE = 0.85
 M.SPAWN_AHEAD_M = 8
 M.SETTLE_S = 1
-M.RESPAWN_SETTLE_S = 1
+M.RESPAWN_SETTLE_S = 0.5
 M.DRIVE_INTERVAL_S = 1
 M.SPEED_INTERVAL_S = 0.2
 M.ROAD_REACH_M = 20
@@ -61,7 +62,7 @@ M.LOOK_AHEAD_KV = 0.60
 M.FRICTION_MULT = 1.10
 M.GRACE_S = 6
 M.STUCK_SPEED = 2
-M.STUCK_S = 4
+M.STUCK_S = 2
 M.FLIP_UP = 0.35
 M.FLIP_S = 1.5
 
@@ -354,7 +355,7 @@ function M.new()
     grace, stuckT, flipT, kick = 0, 0, 0, nil
     crashes, replanSeq, rlAppends, rlRestarts, mapSwaps, lastDiag, lastS, lastSpeed, lastVLat, lastRoadDist = 0, 0, 0, 0, 0, nil, 0, 0, 0, nil
     ext.packSlot, ext.packSize, ext.emptyChainCount = 1, 1, 0
-    ext.lastPosZ, ext.lastDamage, ext.driverState, ext.lastTrace, ext.telemetryActive, ext.lastReplanS = nil, 0, nil, nil, false, nil
+    ext.lastPosZ, ext.lastDamage, ext.driverState, ext.lastTrace, ext.telemetryActive, ext.lastReplanS, ext.pendingLineLaunch = nil, 0, nil, nil, false, nil, nil
   end
   reset()
 
@@ -946,15 +947,25 @@ function M.new()
               flat[#flat + 1] = string.format('%.2f,%.2f,%.2f,%.5f,%.2f,%.2f', pt.x, pt.y, pt.z, pt.k or 0, rL, rR)
             end
             local skill = customSkill()
+            local launchCmd = ''
+            if ext.pendingLineLaunch then
+              local lp = ext.pendingLineLaunch
+              ext.pendingLineLaunch = nil
+              if lp.maxSpeed then
+                launchCmd = string.format('; earthRallyDriver.launchAtTargetSpeed(%.2f, %.2f)', lp.scale or M.RESPAWN_SPEED_SCALE, lp.maxSpeed)
+              else
+                launchCmd = string.format('; earthRallyDriver.launchAtTargetSpeed(%.2f)', lp.scale or M.RESPAWN_SPEED_SCALE)
+              end
+            end
             command(obj, string.format(
               "if not earthRallyDriver and extensions and extensions.load then extensions.load('earthRallyDriver') end; "
                 .. "if earthRallyDriver then "
                 .. "earthRallyDriver.setParams({aggression=%.2f, speedCap=%.2f, avoidCars=%s, debugDraw='%s'}); "
                 .. "earthRallyDriver.setTelemetry(%s); "
                 .. "earthRallyDriver.setPath({%s}); "
-                .. "earthRallyDriver.setActive(true) end",
+                .. "earthRallyDriver.setActive(true)%s end",
               skill, cap or M.UNLIMITED_SPEED, avoidCars and 'true' or 'false', debugDraw,
-              ext.telemetryActive and 'true' or 'false', table.concat(flat, ',')))
+              ext.telemetryActive and 'true' or 'false', table.concat(flat, ','), launchCmd))
             rlCommitted, rlCommittedEndS, rlForceStart = nil, nil, false
             ext.lastReplanS = s
             if ext.telemetryActive and a.toGeo then
@@ -1319,6 +1330,7 @@ function M.new()
 
   local function hold(obj)
     holding, planEnd, lastChain, lastRawIds, lastTail, rlCommitted, rlCommittedEndS, rlForceStart, lastSpeedCap = true, nil, nil, nil, nil, nil, nil, false, nil
+    ext.pendingLineLaunch = nil
     if customDriver then
       command(obj, "if earthRallyDriver then earthRallyDriver.setActive(false) end; ai.setMode('stop')")
     else
@@ -1328,7 +1340,7 @@ function M.new()
 
   -- Put the vehicle back on the route at targetS, upright and moving at launchSpeed, with skipped
   -- checkpoints counted as passed. Used when far behind, stuck or flipped. Returns true on success.
-  local function respawn(a, obj, targetS, speed, runTime)
+  local function respawn(a, obj, targetS, speed, runTime, behindPlayer)
     local s = math.max(0, math.min(track.total, targetS))
     local pt = M.pointAt(track, s)
     local x, y = a.toGame(pt.lat, pt.lon, 0)
@@ -1342,9 +1354,20 @@ function M.new()
     local ok = pcall(teleporter.safeTeleport, obj, vec3(x, y, ground + 1),
       quatFromDir(vec3(dx, dy, 0), vec3(0, 0, 1)), nil, nil, false, nil, true)
     if not ok then return false end
-    -- Launch once the reset has settled, alongside the first steer command, capped so a corner respawn is safe.
-    local launchV = owned and math.min(M.RESPAWN_MAX_SPEED, math.max(0, tonumber(speed) or 0)) or 0
-    kick = launchV > 1 and { x = dx * launchV, y = dy * launchV, speed = launchV } or nil
+    -- Launch once the reset has settled, alongside the first steer command.
+    -- Custom AI launches at the racing line's requested speed at the reset point (capped near a slower player when behind).
+    -- Stock AI falls back to the fixed-cap velocity kick.
+    if customDriver then
+      kick = nil
+      ext.pendingLineLaunch = {
+        scale = M.RESPAWN_SPEED_SCALE,
+        maxSpeed = behindPlayer and math.max(12, (tonumber(speed) or 0) + 5) or nil,
+      }
+    else
+      local launchV = owned and math.min(M.RESPAWN_MAX_SPEED, math.max(0, tonumber(speed) or 0)) or 0
+      kick = launchV > 1 and { x = dx * launchV, y = dy * launchV, speed = launchV } or nil
+      ext.pendingLineLaunch = nil
+    end
     prev, planEnd, lastChain, lastRawIds, lastTail, rlCommitted, rlCommittedEndS, rlForceStart, lastSpeedCap, assisted, holding = nil, nil, nil, nil, nil, nil, nil, false, nil, true, false
     driveTimer, speedTimer, respawnWait, grace, stuckT, flipT = 0, 0, M.RESPAWN_SETTLE_S, M.GRACE_S, 0, 0
     if customDriver then
@@ -1576,14 +1599,14 @@ function M.new()
       if offBehind or crashed then
         local okRespawn = false
         if not owned then
-          okRespawn = respawn(a, obj, math.max(0, s - 15), 0, runTime)
+          okRespawn = respawn(a, obj, math.max(0, s - 15), 0, runTime, false)
         elseif crashed and not offBehind and gap >= 20 then
-          okRespawn = respawn(a, obj, math.max(0, s), 0, runTime)
+          okRespawn = respawn(a, obj, math.max(0, s), 0, runTime, false)
           if not okRespawn then
-            okRespawn = respawn(a, obj, math.max(0, playerS - M.RESPAWN_BEHIND_M), playerPose.speed, runTime)
+            okRespawn = respawn(a, obj, math.max(0, playerS - M.RESPAWN_BEHIND_M), playerPose.speed, runTime, true)
           end
         else
-          okRespawn = respawn(a, obj, math.max(0, playerS - M.RESPAWN_BEHIND_M), playerPose.speed, runTime)
+          okRespawn = respawn(a, obj, math.max(0, playerS - M.RESPAWN_BEHIND_M), playerPose.speed, runTime, true)
         end
         if not okRespawn then stuckT, flipT = 0, 0 end
         return true
@@ -1642,6 +1665,7 @@ function M.new()
     local startTimer = math.max(0, M.DRIVE_INTERVAL_S - (driveOffset or 0))
     state, driveTimer, speedTimer, respawnWait, prev, grace = 'racing', startTimer, 0, 0, nil, M.GRACE_S
     planEnd, lastChain, lastRawIds, lastTail, rlCommitted, rlCommittedEndS, rlForceStart, lastSpeedCap, lastSentAgg, lastSentAware, launchRevved = nil, nil, nil, nil, nil, nil, false, nil, nil, nil, false
+    ext.pendingLineLaunch = nil
     logging = M.DEBUG_LOG
     if logging and log then
       log('I', 'earthRally', string.format(
@@ -1977,6 +2001,7 @@ function M.new()
     prev, planEnd, lastChain, lastRawIds, lastTail, rlCommitted, rlCommittedEndS, rlForceStart, lastSpeedCap = nil, nil, nil, nil, nil, nil, nil, true, nil
     ext.emptyChainCount = 0
     ext.lastReplanS = nil
+    ext.pendingLineLaunch = nil
     if customDriver and not wasRebasing then
       local obj = object()
       if obj then
@@ -1990,6 +2015,7 @@ function M.new()
     prev, planEnd, lastChain, lastRawIds, lastTail, rlCommitted, rlCommittedEndS, rlForceStart, lastSpeedCap = nil, nil, nil, nil, nil, nil, nil, true, nil
     ext.emptyChainCount = 0
     ext.lastReplanS = nil
+    ext.pendingLineLaunch = nil
     wasRebasing = false
     local obj = object()
     if obj then

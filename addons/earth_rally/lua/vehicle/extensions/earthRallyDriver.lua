@@ -852,6 +852,33 @@ function M.heartbeat()
   pathAge = 0.0
 end
 
+-- Apply an instantaneous forward launch at the current racing-line target speed (path[1].v),
+-- scaled by `scale` (default 0.85) and optionally capped by `maxSpeed` (m/s).
+function M.launchAtTargetSpeed(scale, maxSpeed)
+  if not (path and #path >= 2 and obj and thrusters and type(thrusters.applyVelocity) == 'function') then
+    return 0.0
+  end
+  local s = type(scale) == 'number' and clamp(scale, 0.0, 1.0) or 0.85
+  local vTarget = (path[1] and path[1].v) or 0.0
+  if type(maxSpeed) == 'number' and maxSpeed > 0.0 then
+    vTarget = math.min(vTarget, maxSpeed)
+  end
+  local launchV = vTarget * s
+  if launchV <= 1.0 then return 0.0 end
+  local d = obj.getDirectionVector and obj:getDirectionVector() or nil
+  if not d then return 0.0 end
+  local v = obj.getVelocity and obj:getVelocity() or nil
+  local curFwd = (v and d.dot and v:dot(d)) or (v and (v.x * d.x + v.y * d.y + v.z * d.z)) or 0.0
+  local dv = launchV - clamp(curFwd, -5.0, launchV)
+  if dv > 0.5 then
+    local kickVec = vec3 and vec3(d.x * dv, d.y * dv, (d.z or 0) * dv)
+      or { x = d.x * dv, y = d.y * dv, z = (d.z or 0) * dv }
+    pcall(thrusters.applyVelocity, kickVec)
+    return launchV
+  end
+  return 0.0
+end
+
 function M.isActive()
   return active
 end

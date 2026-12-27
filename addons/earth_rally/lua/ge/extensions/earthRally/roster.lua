@@ -182,10 +182,66 @@ local function isFiniteNum(n)
   return type(n) == 'number' and n == n and math.abs(n) < math.huge
 end
 
+local function getPerf()
+  local perf = rawget(_G, 'gameplay_vehiclePerformance')
+  if perf then return perf end
+  local ext = rawget(_G, 'extensions')
+  if ext and ext.load then
+    pcall(ext.load, 'gameplay_vehiclePerformance')
+    perf = rawget(_G, 'gameplay_vehiclePerformance')
+  end
+  return perf
+end
+
+local function classFromPI(pi)
+  if pi < 38 then return 'D'
+  elseif pi < 52 then return 'C'
+  elseif pi < 68 then return 'B'
+  elseif pi < 85 then return 'A'
+  elseif pi < 102 then return 'S'
+  else return 'X' end
+end
+
+-- Fallback PI & class estimate from core_vehicles config metadata when gameplay_vehiclePerformance
+-- is unavailable or cannot classify a config (e.g. freeroam without the extension loaded, or custom/mod configs).
+local function estimateFromConfig(cfg)
+  if type(cfg) ~= 'table' then return nil, nil end
+  local power = tonumber(cfg.Power)
+  local weight = tonumber(cfg.Weight)
+  local pi = nil
+  if isFiniteNum(power) and isFiniteNum(weight) and power > 10 and weight > 200 then
+    local pwr = power / weight
+    pi = math.max(15, math.min(130, 15 + 165 * pwr))
+  else
+    local pc = tonumber(cfg['Performance Class'])
+    if isFiniteNum(pc) and pc >= 1 then
+      pi = math.max(15, math.min(115, 15 + (pc - 1) * 11))
+    end
+  end
+  if not pi then return nil, nil end
+  return classFromPI(pi), pi
+end
+
+local function findConfigInModel(md, configKey)
+  if not (md and type(md.configs) == 'table' and configKey) then return nil end
+  if type(md.configs[configKey]) == 'table' then return md.configs[configKey] end
+  for _, cfg in pairs(md.configs) do
+    if type(cfg) == 'table' and cfg.key == configKey then return cfg end
+  end
+  return nil
+end
+
 function M.playerPerformance(veh)
   local model = vehicleModel(veh)
   local configPath = veh and veh.partConfig or nil
   local configKey = configKeyFromPath(configPath)
+  local cv = rawget(_G, 'core_vehicles')
+  if cv and cv.getCurrentVehicleDetails and (not configKey or configKey:find('{', 1, true)) then
+    local okD, det = pcall(cv.getCurrentVehicleDetails)
+    if okD and type(det) == 'table' and type(det.current) == 'table' then
+      configKey = det.current.config_key or det.current.key or configKey
+    end
+  end
   local info = {
     model = model,
     config = configPath,
@@ -194,7 +250,7 @@ function M.playerPerformance(veh)
     pi = nil,
     label = model or 'Player',
   }
-  local perf = rawget(_G, 'gameplay_vehiclePerformance')
+  local perf = getPerf()
   if perf and veh and veh.getID and perf.getClassFromVehId then
     local ok, data = pcall(perf.getClassFromVehId, veh:getID())
     if ok and type(data) == 'table' then
@@ -209,11 +265,29 @@ function M.playerPerformance(veh)
       info.pi = isFiniteNum(data.performanceIndex) and data.performanceIndex or nil
     end
   end
-  local cv = rawget(_G, 'core_vehicles')
   if cv and model and cv.getModel then
     local ok, md = pcall(cv.getModel, model)
-    if ok and md and md.model and md.model.Name then
-      info.label = md.model.Name
+    if ok and md then
+      if md.model and md.model.Name then info.label = md.model.Name end
+      if not info.pi then
+        local cfg = findConfigInModel(md, configKey)
+        local estClass, estPi = estimateFromConfig(cfg)
+        if estPi then
+          info.className = info.className or estClass
+          info.pi = estPi
+        elseif type(md.configs) == 'table' then
+          -- Custom/modified build not matching a stock config key: use the model's average stock PI.
+          local sum, cnt = 0, 0
+          for _, c in pairs(md.configs) do
+            local _, cpi = estimateFromConfig(c)
+            if cpi then sum, cnt = sum + cpi, cnt + 1 end
+          end
+          if cnt > 0 then
+            info.pi = sum / cnt
+            info.className = info.className or classFromPI(info.pi)
+          end
+        end
+      end
     end
   end
   return info
@@ -221,10 +295,11 @@ end
 
 local function collectCandidates()
   local cv = rawget(_G, 'core_vehicles')
-  local perf = rawget(_G, 'gameplay_vehiclePerformance')
-  if not (cv and cv.getModelList and cv.getModel and perf and perf.getClassFromConfig) then
+  if not (cv and cv.getModelList and cv.getModel) then
     return {}
   end
+  local perf = getPerf()
+  local hasPerf = perf and perf.getClassFromConfig ~= nil
   local okList, list = pcall(cv.getModelList)
   if not (okList and type(list) == 'table' and type(list.models) == 'table') then
     return {}
@@ -242,16 +317,26 @@ local function collectCandidates()
           if cfgKey and not CONFIG_TYPE_BLACKLIST[cfgType]
               and not isBadConfigName(cfgKey, cfg.Configuration or cfg.Name)
               and hasAcceptableBrakes(cfg) then
-            local okC, classData = pcall(perf.getClassFromConfig, key, cfgKey)
-            if okC and type(classData) == 'table' and classData.class and classData.class.name
-                and isFiniteNum(classData.performanceIndex) then
+            local className, pi = nil, nil
+            if hasPerf then
+              local okC, classData = pcall(perf.getClassFromConfig, key, cfgKey)
+              if okC and type(classData) == 'table' and classData.class and classData.class.name
+                  and isFiniteNum(classData.performanceIndex) then
+                className = classData.class.name
+                pi = classData.performanceIndex
+              end
+            end
+            if not pi then
+              className, pi = estimateFromConfig(cfg)
+            end
+            if className and isFiniteNum(pi) then
               local cfgName = cfg.Configuration or cfgKey
               out[#out + 1] = {
                 model = key,
                 config = cfgKey,
                 label = modelName .. ' ' .. cfgName,
-                className = classData.class.name,
-                pi = classData.performanceIndex,
+                className = className,
+                pi = pi,
                 paints = md.model and md.model.paints or nil,
               }
             end

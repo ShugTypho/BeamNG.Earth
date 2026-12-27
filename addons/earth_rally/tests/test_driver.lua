@@ -624,6 +624,48 @@ do
   _G.obj.getVelocity = origGetVel
 end
 
+-- 20. launchAtTargetSpeed: launches along vehicle forward direction at scaled racing-line speed
+--     (fast on straight, slow in tight corner, respects optional maxSpeed cap).
+do
+  local appliedVel = nil
+  _G.thrusters = { applyVelocity = function(v) appliedVel = v end }
+  local origGetVel = _G.obj.getVelocity
+  _G.obj.getVelocity = function() return makeVec3(0, 0, 0) end
+
+  local straight = {}
+  for s = 0, 200, 5 do
+    straight[#straight + 1] = 0; straight[#straight + 1] = s; straight[#straight + 1] = 0
+    straight[#straight + 1] = 0; straight[#straight + 1] = 3.5; straight[#straight + 1] = 3.5
+  end
+  car = { x = 0, y = 0, heading = 0, v = 0, yawRate = 0, mu = 1.4, L = 2.6, maxSteer = 0.56 }
+  driver.setActive(false)
+  driver.setParams({ aggression = 1.0, speedCap = 50, avoidCars = false })
+  driver.setPath(straight)
+  driver.setActive(true)
+  local vStraight = driver.launchAtTargetSpeed(0.85)
+  check(appliedVel and math.abs(vStraight - 42.5) < 0.5 and math.abs(appliedVel.y - 42.5) < 0.5,
+    string.format('launchAtTargetSpeed kicks straight at 85%% of target speed (got %.2f)', vStraight))
+
+  appliedVel = nil
+  local vCapped = driver.launchAtTargetSpeed(0.85, 20)
+  check(appliedVel and math.abs(vCapped - 17.0) < 0.5 and math.abs(appliedVel.y - 17.0) < 0.5,
+    string.format('launchAtTargetSpeed respects optional maxSpeed cap (got %.2f)', vCapped))
+
+  local tightCorner = {}
+  for s = 0, 200, 5 do
+    tightCorner[#tightCorner + 1] = 0; tightCorner[#tightCorner + 1] = s; tightCorner[#tightCorner + 1] = 0
+    tightCorner[#tightCorner + 1] = 0.04; tightCorner[#tightCorner + 1] = 3.5; tightCorner[#tightCorner + 1] = 3.5
+  end
+  appliedVel = nil
+  driver.setPath(tightCorner)
+  local vCorner = driver.launchAtTargetSpeed(0.85)
+  check(appliedVel and vCorner > 10.0 and vCorner < 16.0,
+    string.format('launchAtTargetSpeed slows launch for tight R=25m corner (got %.2f)', vCorner))
+
+  _G.thrusters = nil
+  _G.obj.getVelocity = origGetVel
+end
+
 driver.setActive(false)
 print(string.format('earth rally driver: %d passed, %d failed', passed, failed))
 os.exit(failed == 0 and 0 or 1)
