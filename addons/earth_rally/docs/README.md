@@ -23,7 +23,7 @@ flowchart LR
 
   subgraph GE["Game Engine (GE Lua)"]
     NGLUA["beamngEarth/navgraph.lua<br/>map.nodes + rebasing"]
-    MAIN["earthRally/main.lua<br/>race loop, rebase hooks, Watch AI"]
+    MAIN["earthRally/main.lua + main/*.lua<br/>facade, route, pack, session, Watch AI"]
     RIVAL["earthRally/rival.lua + rival/*.lua<br/>facade, track, pathfinder, steering, commands, config, recovery"]
     RL["earthRally/raceline.lua<br/>C2 spline + pentadiagonal QP + QSS"]
     AIT["earthRally/aitest.lua<br/>2 Hz JSON + replansTrace"]

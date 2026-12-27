@@ -13,7 +13,7 @@ All constants, formulas, thresholds, and line references are verified directly a
 - `addons/earth_rally/lua/ge/extensions/earthRally/rival/commands.lua` (GE↔Vehicle bridge & Lua command builders)
 - `addons/earth_rally/lua/ge/extensions/earthRally/rival/config.lua` (live tuning setters, presets, telemetry, status)
 - `addons/earth_rally/lua/ge/extensions/earthRally/rival/recovery.lua` (hold, respawn, stuck/flip, rebase/graph/map handlers)
-- `addons/earth_rally/lua/ge/extensions/earthRally/main.lua`
+- `addons/earth_rally/lua/ge/extensions/earthRally/main.lua` and `addons/earth_rally/lua/ge/extensions/earthRally/main/{route,pack,session}.lua` (public extension facade, route/alignment, rival pack & standings, run lifecycle)
 - `addons/earth_rally/lua/vehicle/extensions/earthRallyDriver.lua`
 
 ---

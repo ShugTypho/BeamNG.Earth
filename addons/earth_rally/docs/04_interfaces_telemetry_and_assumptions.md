@@ -4,7 +4,7 @@ This reference documents every boundary between the Earth Rally addon and BeamNG
 
 All API calls, field names, defaults, and line numbers are verified directly against:
 - `addons/earth_rally/lua/ge/extensions/earthRally/rival.lua` and `addons/earth_rally/lua/ge/extensions/earthRally/rival/{track,commands,pathfinder,steering,config,recovery}.lua`
-- `addons/earth_rally/lua/ge/extensions/earthRally/main.lua`
+- `addons/earth_rally/lua/ge/extensions/earthRally/main.lua` and `addons/earth_rally/lua/ge/extensions/earthRally/main/{route,pack,session}.lua`
 - `addons/earth_rally/lua/ge/extensions/earthRally/aitest.lua`
 - `addons/earth_rally/lua/ge/extensions/earthRally/raceline.lua`
 - `addons/earth_rally/lua/ge/extensions/earthRally/roster.lua`
@@ -31,7 +31,7 @@ All API calls, field names, defaults, and line numbers are verified directly aga
 | `obj:getDirectionVectorUp()` | `rival.lua:1390`, `1503` | `vec3` (unit) | — | World | Vehicle up axis. `up.z < 0.35` (`FLIP_UP`) for `>= 1.5 s` (`FLIP_S`) triggers flip respawn (`rival.lua:64-65, 1394-1395`); also crossed with forward vector to get rightward unit vector for `vLat`. |
 | `obj:getInitialWidth()` | `rival.lua:860-862`, `931-933` | `number` | m | Vehicle | Undeformed vehicle bounding width, clamped to `(0.5, 5.0)` with fallback `raceline.DEFAULT_CAR_WIDTH = 2.0 m`. Used to shrink the drivable corridor (`halfCorr = r - 0.5*carWidth - margin`). |
 | `getPlayerVehicle(0)` / `getObjectByID(id)` | `main.lua:81, 86`, `rival.lua:464, 1194` | `BeamNGVehicle` or `nil` | — | Engine | Resolves player vehicle or rival handle by integer ID. Vehicle metadata read: `v:getID()`, `v.JBeam` / `v:getJBeamFilename()`, `v.partConfig` (`main.lua:311, 631`, `rival.lua:1434-1436`). |
-| `castRayStatic(origin, dir, len)` | `main.lua:197-200` | `number` (hit distance) | m | World | Downward raycast during `alignVehicleToRoute()` to place the car accurately on elevated bridges/overpasses above raw terrain height. |
+| `castRayStatic(origin, dir, len)` | `main/route.lua` | `number` (hit distance) | m | World | Downward raycast during `alignVehicleToRoute()` to place the car accurately on elevated bridges/overpasses above raw terrain height. |
 | `beamngEarth_api` (`toGeo`, `toGame`, `groundHeight`, `gps`, `gpsRoute`, `pose`, `inWorld`, `connected`, `ready`, `rebasing`) | `main.lua:71-78, 124-219`, `rival.lua:140, 522, 606, 614, 1473` | Various | `lat/lon`: deg; `x/y/z/groundHeight`: m; `speed`: m/s | Geo (WGS84) ↔ World | Requires API v1 with capabilities `'gpsRoute'`, `'routeGeometry'`, `'rebase'`. **Quirk:** `groundHeight(x, y)` returns `(height, kind)` where `kind == 'terrain'` means collidable streamed terrain and `kind == 'land'` means low-detail non-collidable background outside the streamed block—used to hold/respawn rivals before they drive off the terrain edge (`rival.lua:612-617, 1554, 1572-1583`). During `rebasing() == true`, world coordinates shift, so all cached paths and obstacles are invalidated (`rival.lua:1473-1481, 1922-1945`). |
 
 ### 1.2 Vehicle Lua Reads
@@ -77,7 +77,7 @@ All GE→Vehicle commands are sent asynchronously via `pcall(obj.queueLuaCommand
 | `ai.setSpeedMode('limit')`, `ai.setSpeed(cap)`, `ai.setAggression(v)`, `ai.setAggressionMode(m)`, `ai.setAvoidCars(m)`, `ai.setRacing(b)`, `ai.setParameters({...})`, `ai.setSpeedProfileMode('ForwBack')`, `ai.setVehicleDebugMode({debugMode=m})` | `rival.lua:323, 336, 424-444, 1047-1076, 1166, 1180, 1189, 1647, 1664, 1675, 1686, 1696-1701, 1781` | Stock AI scalars/tables | Live tuning and pacing for Stock AI. |
 | `electrics.setIgnitionLevel(3)` & `input.event('throttle', thr, 1)` | `rival.lua:1452-1455, 1619` | Ignition level / throttle `[0.45..0.65]` | Launch rev 1.0 s before countdown end (`revForLaunch()`), cleared to `0` on `go()`. |
 | `thrusters.applyVelocity(d * speed)` | `rival.lua:1545-1548` | `vec3` (m/s) | Post-respawn rolling launch fallback alongside GE `obj:applyClusterVelocityScaleAdd` (`rival.lua:1544`). |
-| **Direct GE Engine Calls** (`core_vehicleBridge.executeAction(obj, 'setFreeze', bool)`, `core_vehicles.spawnNewVehicle`, `spawn.safeTeleport`, `obj:delete()`) | `main.lua:88, 202, 307`; `rival.lua:469, 1365, 1446, 1958` | Engine objects / transforms | Freeze during countdown/settle, spawn rivals on grid, teleport/respawn on stage start or crash, and delete owned rival vehicles on despawn. |
+| **Direct GE Engine Calls** (`core_vehicleBridge.executeAction(obj, 'setFreeze', bool)`, `core_vehicles.spawnNewVehicle`, `spawn.safeTeleport`, `obj:delete()`) | `main.lua`, `main/{route,session}.lua`; `rival.lua` | Engine objects / transforms | Freeze during countdown/settle, spawn rivals on grid, teleport/respawn on stage start or crash, and delete owned rival vehicles on despawn. |
 
 ### 2.2 Vehicle Lua → GE Lua (via `obj:queueGameEngineLua` & Engine Hooks)
 
@@ -99,7 +99,7 @@ All GE→Vehicle commands are sent asynchronously via `pcall(obj.queueLuaCommand
 
 ## 3. UI Controls & Difficulty Mapping (`app.js` → `main.lua` → `rival.lua` → `earthRallyDriver.lua`)
 
-The AngularJS UI (`app.js`) polls `earthRally_main.status()` every **250 ms** (`app.js:325`) and dispatches mutations via `bngApi.engineLua('earthRally_main.<method>(...)')` (`app.js:230-241`). `main.lua` fans all AI settings out across every active rival via `applyToRivals()` (`main.lua:39-44, 398-408`).
+The AngularJS UI (`app.js`) polls `earthRally_main.status()` every **250 ms** (`app.js:325`) and dispatches mutations via `bngApi.engineLua('earthRally_main.<method>(...)')` (`app.js:230-241`). `main.lua` fans all AI settings out across every active rival via `packMod.applyToRivals()` (`main/pack.lua`).
 
 ### 3.1 Complete UI Control Table
 
@@ -139,7 +139,7 @@ When racing against $N > 1$ rivals (`main.lua:334-350`), each rival is assigned 
   $$\text{skill}(i) = \operatorname{clamp}(\text{base} + \text{spread}(i),\; 0.60,\; 1.00)$$
   Spreading **downward** from the selected difficulty guarantees that when the player chooses `aggression >= 1.0`, rivals #2..#N still separate cleanly (`1.00, 0.97, 0.94, 0.91, 0.88` for $N=5$) instead of all clipping against the `1.00` ceiling. In `earthRallyDriver.lua:109-116`, `skill` scales both cornering/braking grip (`aLat = mu * G * 0.70 * skill`, `aBrk = 0.90 * aLat`) and pedal throttle ceiling (`currentThrottleCap` linearly from `0.75` at `skill = 0.60` to `1.00` at `skill = 1.00`).
 
-- **Stock AI (`aggOffset()` in `main.lua:54-57` & `effectiveAggression()` in `rival.lua:408-410`):**
+- **Stock AI (`aggOffset()` in `main/pack.lua` & `effectiveAggression()` in `rival.lua`):**
   $$\text{aggOffset}(i) = -0.06 + \frac{i - 1}{N - 1} \cdot 0.12 \in [-0.06,\; +0.06]$$
   Spread is **symmetric** around `aggression`, clamped to `[0.3, 2.0]`, and then dynamically boosted on straights/fast sweepers by `scheduledAggression()` (`+aggStraightBonus` when $\kappa \le 0.008$, tapering to `+0` at $\kappa \ge 0.022$, `rival.lua:206-211`).
 
