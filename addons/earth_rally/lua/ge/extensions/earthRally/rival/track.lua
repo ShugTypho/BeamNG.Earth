@@ -134,6 +134,23 @@ function M.tailSpeed(cfg, track, s)
   return math.max(cfg.TAIL_SPEED_MIN, math.min(cfg.TAIL_SPEED_MAX, v))
 end
 
+-- Braking-discounted effective curvature (1/m) at `endS` for corners up to 100 m beyond a truncated
+-- path window. Independent of tire mu/skill: aLat / k_eff = aLat / k + 1.6 * d * aLat.
+function M.tailCurvature(track, endS)
+  if not (track and track.total and endS) or endS >= track.total - 5 then return 0 end
+  local maxEff = 0
+  for _, d in ipairs({ 0, 15, 30, 45, 60, 80, 100 }) do
+    local at = endS + d
+    if at > track.total then break end
+    local k = trackKappaAt(track, at, 20)
+    if k > 1e-4 then
+      local eff = k / (1 + 1.6 * d * k)
+      if eff > maxEff then maxEff = eff end
+    end
+  end
+  return maxEff
+end
+
 -- Peak upcoming track curvature (1/m) over a speed-scaled lookahead window (100-180 m).
 function M.curvatureAhead(track, s, speed)
   if not (track and track.total and s) then return 0 end

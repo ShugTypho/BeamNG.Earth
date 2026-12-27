@@ -10,9 +10,12 @@ local M = {}
 
 local ROLLOUT_STEPS = 10      -- 10 x 0.25 s = 2.5 s prediction horizon
 local ROLLOUT_DT = 0.25
-local HALF_CAR = 1.05         -- half vehicle width for rival clearance checks (m)
-local EDGE_PAD = 0.25         -- keep overtaking car's outer tires >= 0.25 m inside nominal OSM road edge (m)
-local MIN_PASS_ROOM = 2.20    -- minimum center-to-center lateral clearance beside rival to commit overtake (m)
+local HALF_CAR = 0.95         -- half vehicle width for rival clearance checks (m; ~1.9 m car)
+local EDGE_PAD = 0.0          -- allow outer tires right up to nominal asphalt edge during overtakes (m)
+local MIN_PASS_ROOM = 1.90    -- minimum center-to-center lateral clearance beside rival to commit overtake (m)
+local STAY_PASS_ROOM = 1.75   -- hysteresis floor to stay in an already-committed overtake (m)
+local HARD_BRAKE_LAT = 1.90   -- matches MIN_PASS_ROOM so committed overtakes can never deadlock on 6 m roads (m)
+local MOVE_FOLLOW_GAP = 5.0   -- bumper-to-bumper following gap for moving rivals (m)
 local OVERLAP_AHEAD_S = 3.5   -- longitudinal overlap ahead of front bumper for side-by-side rule (m)
 local OVERLAP_BEHIND_S = 6.5  -- longitudinal overlap behind front bumper (covers full car length + rival half-length)
 local MERGE_CLEAR_S = 8.5     -- distance our front bumper must be ahead of rival center before merging back (m)
@@ -24,6 +27,16 @@ local function clamp(x, lo, hi)
   if x < lo then return lo end
   if x > hi then return hi end
   return x
+end
+
+local function followGap(cfg, vFwd, oSpdS)
+  if vFwd < 5.0 then
+    return math.min(cfg.AVOID_STOP_GAP, 4.2 + 0.3 * vFwd)
+  end
+  if oSpdS > 3.0 then
+    return MOVE_FOLLOW_GAP
+  end
+  return cfg.AVOID_STOP_GAP
 end
 
 function M.newState()
@@ -232,7 +245,9 @@ function M.update(st, cfg, navigation, speedplan, dt, carS, carLat, vFwd, rL, rR
     local rightRel = oLat - carLat
     local oSpdS = math.max(0.0, oDot)
     local oSpdD = ovx * onx + ovy * ony
-    local stopDist = math.max(0.0, vFwd * vFwd - oSpdS * oSpdS) / (2.0 * st.currentABrk * 0.75) + cfg.AVOID_STOP_GAP + 8.0
+    local fGap = followGap(cfg, vFwd, oSpdS)
+    local stopDist = math.max(0.0, vFwd * vFwd - oSpdS * oSpdS) / (2.0 * st.currentABrk * 0.75)
+      + fGap + (oSpdS > 3.0 and 4.0 or 8.0)
     local checkDist = math.min(cfg.AVOID_DIST_MAX, math.max(22.0, stopDist))
 
     -- Genuine side-by-side overlap (leave-a-car-width rule): excludes cars dead ahead while trailing.
@@ -256,11 +271,10 @@ function M.update(st, cfg, navigation, speedplan, dt, carS, carLat, vFwd, rL, rR
       end
     end
 
-    -- Hard low-level safety net: only brake when NOT laterally cleared (|rightRel| < 2.25 m).
-    -- Scale stop gap down at grid-launch crawl speeds (< 5 m/s) so cars roll off immediately behind 8 m spawns.
-    if along > 0.0 and along < checkDist and math.abs(rightRel) < 2.25 then
-      local stopGap = vFwd < 5.0 and math.min(cfg.AVOID_STOP_GAP, 4.5 + 0.6 * vFwd) or cfg.AVOID_STOP_GAP
-      local remDist = math.max(0.0, along - stopGap)
+    -- Hard low-level safety net: only brake when NOT laterally cleared (|rightRel| < HARD_BRAKE_LAT).
+    -- Uses tighter gap for grid-launch crawl (< 5 m/s) and moving rivals so overtakes keep closing speed.
+    if along > 0.0 and along < checkDist and math.abs(rightRel) < HARD_BRAKE_LAT then
+      local remDist = math.max(0.0, along - fGap)
       local safeV = math.sqrt(math.max(0.0, oSpdS * oSpdS + 2.0 * st.currentABrk * 0.75 * remDist))
       if not capV or safeV < capV then capV = safeV end
     end
@@ -310,8 +324,9 @@ function M.update(st, cfg, navigation, speedplan, dt, carS, carLat, vFwd, rL, rR
     desiredTarget = clamp(rawTarget, maxLeftShift, maxRightShift)
     laneLen = clamp(vFwd * 1.0, 12.0, 30.0)
     -- If a second rival is also dead ahead while we are side-by-side, apply trailing speed cap cleanly.
-    if tAlong and tAlong > OVERLAP_AHEAD_S and math.abs(tRightRel) < 2.3 then
-      local remDist = math.max(0.0, tAlong - cfg.AVOID_STOP_GAP - 2.0)
+    if tAlong and tAlong > OVERLAP_AHEAD_S and math.abs(tRightRel) < HARD_BRAKE_LAT then
+      local fGap = followGap(cfg, vFwd, tOSpdS)
+      local remDist = math.max(0.0, tAlong - fGap - 0.5)
       local trailV = math.sqrt(math.max(0.0, tOSpdS * tOSpdS + 2.0 * st.currentABrk * 0.65 * remDist))
       if not capV or trailV < capV then capV = trailV end
     end
@@ -320,13 +335,15 @@ function M.update(st, cfg, navigation, speedplan, dt, carS, carLat, vFwd, rL, rR
       st.path, st.curIdx, speedplan, carS, vFwd,
       tOS, tOLat, tOSpdS, tOSpdD, tOIdx
     )
+    local stayL = roomL >= STAY_PASS_ROOM
+    local stayR = roomR >= STAY_PASS_ROOM
     local canPassL = roomL >= MIN_PASS_ROOM
     local canPassR = roomR >= MIN_PASS_ROOM
     local stoppedAhead = tOSpdS < 2.0
     local hairpinBlock = (maxK > HAIRPIN_K_BLOCK) and (not stoppedAhead)
 
     local lockedValid = ot.lockTimer > 0.0 and ot.side ~= 0 and (
-      (ot.side < 0 and canPassL) or (ot.side > 0 and canPassR)
+      (ot.side < 0 and stayL) or (ot.side > 0 and stayR)
     )
 
     if lockedValid then
@@ -348,9 +365,10 @@ function M.update(st, cfg, navigation, speedplan, dt, carS, carLat, vFwd, rL, rR
     else
       desiredMode = 'TRAILING'
       desiredSide = 0
-      desiredTarget = clamp(passLat, maxLeftShift, maxRightShift)
+      desiredTarget = clamp(0.0, maxLeftShift, maxRightShift)
       if tAlong > 0.0 then
-        local remDist = math.max(0.0, tAlong - cfg.AVOID_STOP_GAP - 2.0)
+        local fGap = followGap(cfg, vFwd, tOSpdS)
+        local remDist = math.max(0.0, tAlong - fGap - 0.5)
         local trailV = math.sqrt(math.max(0.0, tOSpdS * tOSpdS + 2.0 * st.currentABrk * 0.65 * remDist))
         if not capV or trailV < capV then capV = trailV end
       end
@@ -364,9 +382,10 @@ function M.update(st, cfg, navigation, speedplan, dt, carS, carLat, vFwd, rL, rR
       if vFwd > 15.0 and ot.side ~= 0 and desiredSide == -ot.side and math.abs(desiredTarget - ot.dCur) > 3.5 then
         desiredMode = 'TRAILING'
         desiredSide = 0
-        desiredTarget = clamp(passLat, maxLeftShift, maxRightShift)
+        desiredTarget = clamp(0.0, maxLeftShift, maxRightShift)
         if tAlong > 0.0 then
-          local remDist = math.max(0.0, tAlong - cfg.AVOID_STOP_GAP - 2.0)
+          local fGap = followGap(cfg, vFwd, tOSpdS)
+          local remDist = math.max(0.0, tAlong - fGap - 0.5)
           local trailV = math.sqrt(math.max(0.0, tOSpdS * tOSpdS + 2.0 * st.currentABrk * 0.65 * remDist))
           if not capV or trailV < capV then capV = trailV end
         end

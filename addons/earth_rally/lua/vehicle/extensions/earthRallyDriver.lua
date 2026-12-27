@@ -79,6 +79,7 @@ local st = {
   obstaclesAge = 0.0,
   -- Active path: { {x, y, z, k, rL, rR, s, v}, ... }
   path = nil,
+  tailK = 0.0,
   params = {
     aggression = 1.0,
     frictionMult = 1.05,
@@ -100,10 +101,10 @@ end
 
 local function driveCar(steering, throttle, brake, pbrake)
   if not (input and input.event) then return end
-  input.event('steering', steering, 'FILTER_AI', nil, nil, nil, 'ai')
-  input.event('throttle', throttle, 'FILTER_AI', nil, nil, nil, 'ai')
-  input.event('brake', brake, 'FILTER_AI', nil, nil, nil, 'ai')
-  input.event('parkingbrake', pbrake or 0, 'FILTER_AI', nil, nil, nil, 'ai')
+  input.event('steering', steering, 'FILTER_DIRECT', nil, nil, nil, 'ai')
+  input.event('throttle', throttle, 'FILTER_DIRECT', nil, nil, nil, 'ai')
+  input.event('brake', brake, 'FILTER_DIRECT', nil, nil, nil, 'ai')
+  input.event('parkingbrake', pbrake or 0, 'FILTER_DIRECT', nil, nil, nil, 'ai')
 end
 
 local function drawDebug()
@@ -318,12 +319,14 @@ function M.updateGFX(dt)
   end
 
   driveCar(steerCmd, throttle, brake, pbrake)
+  if calibration.updateBrakeCalibration(st, CFG, dt, speed, brake, kHere, pitchSin) then speedplan.rebuildSpeeds(st, CFG, calibration) end
   pushTelemetry(dt, throttle, brake, steerCmd, pbrake, psiE, eY, kRef, vTarget, sAt, st.path[#st.path].s, rL, rR, avoidCap, avoidShift)
   drawDebug()
 end
 
 -- Receive packed flat array {x, y, z, k, rL, rR, ...} (6 floats per station) from GE rival.lua.
-function M.setPath(flat)
+-- Optional `tailK` (1/m) is the braking-discounted effective curvature beyond path[#path] for truncated tiles.
+function M.setPath(flat, tailK)
   if type(flat) ~= 'table' or #flat < 12 then return end
   local pts = {}
   local cumS = 0.0
@@ -339,6 +342,7 @@ function M.setPath(flat)
   end
   if count < 2 then return end
   st.path = pts
+  st.tailK = type(tailK) == 'number' and tailK > 0 and tailK or 0.0
   st.curIdx = 1
   st.needFullSearch = true
   st.pathAge = 0.0
@@ -397,9 +401,9 @@ function M.setActive(on)
     st.needFullSearch = true
     st.wheelBaseMeasured = false
     st.maxSteerRad = CFG.MAX_STEER_RAD
-    st.aeroDownCoef = 0.0
+    st.aeroDownCoef, st.brkScale, st.lastBrkScale, st.prevSpd = 0.0, 1.0, 1.0, nil
     st.muLogged = false
-    st.muSmooth = nil
+    st.muSmooth, st.prevSpd = nil, nil
     st.muPollTimer = 0.0
     overtake.reset(st)
   else
@@ -408,7 +412,7 @@ function M.setActive(on)
       controller.mainController.setGearboxMode(st.savedGearboxMode)
     end
     st.savedGearboxMode = nil
-    st.path = nil
+    st.path, st.tailK = nil, 0.0
     st.obstacles = nil
     st.lastSteer = 0.0
     st.betaEma = 0.0
@@ -462,11 +466,11 @@ function M.onExtensionLoaded()
   st.active = false
   st.telemetryEnabled = false
   st.telemetryTimer = 0.0
-  st.path = nil
+  st.path, st.tailK = nil, 0.0
   st.obstacles = nil
   st.lastSteer = 0.0
   st.betaEma = 0.0
-  st.muSmooth = nil
+  st.muSmooth, st.prevSpd = nil, nil
   st.muPollTimer = 0.0
   st.wheelBaseMeasured = false
   overtake.reset(st)
@@ -479,7 +483,7 @@ end
 function M.onReset()
   st.lastSteer = 0.0
   st.betaEma = 0.0
-  st.muSmooth = nil
+  st.muSmooth, st.prevSpd = nil, nil
   st.muPollTimer = 0.0
   st.curIdx = 1
   st.needFullSearch = true

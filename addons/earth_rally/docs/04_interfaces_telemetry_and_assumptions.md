@@ -8,7 +8,7 @@ All API calls, field names, defaults, and line numbers are verified directly aga
 - `addons/earth_rally/lua/ge/extensions/earthRally/aitest.lua`
 - `addons/earth_rally/lua/ge/extensions/earthRally/raceline.lua`
 - `addons/earth_rally/lua/ge/extensions/earthRally/roster.lua`
-- `addons/earth_rally/lua/vehicle/extensions/earthRallyDriver.lua` and `addons/earth_rally/lua/vehicle/extensions/earthRallyDriver/{calibration,speedplan,navigation}.lua`
+- `addons/earth_rally/lua/vehicle/extensions/earthRallyDriver.lua` and `addons/earth_rally/lua/vehicle/extensions/earthRallyDriver/{calibration,speedplan,navigation,overtake}.lua`
 - `addons/earth_rally/lua/vehicle/extensions/earthRallyAssist.lua`
 - `addons/earth_rally/ui/modules/apps/EarthRally/app.js`
 - `addons/earth_rally/tests/analyze_runs.py`
@@ -66,7 +66,7 @@ All GE→Vehicle commands are sent asynchronously via `pcall(obj.queueLuaCommand
 |---|---|---|---|
 | `extensions.load('earthRallyDriver')` / `extensions.unload('earthRallyDriver')` | `rival.lua:454-459, 901, 1621, 1711-1713, 1957, 1966` | Extension name string | Loads/unloads the Custom AI vehicle controller. On unload, calls `earthRallyDriver.setActive(false)` first to release inputs and restore gearbox mode. |
 | `extensions.load('earthRallyAssist')` / `extensions.unload('earthRallyAssist')` | `rival.lua:447-452, 1620, 1699, 1957, 1967` | Extension name string | Loads/unloads per-axle ABS/TCS pedal assist (`earthRallyAssist.lua`). Wraps `input.event` only for `source == 'ai'`. |
-| `earthRallyDriver.setPath({...})` | `rival.lua:892-907` → `earthRallyDriver.lua:476-496` | **6-float-stride flat array:** `{x, y, z, k, rL, rR, ...}` (`%.2f,%.2f,%.2f,%.5f,%.2f,%.2f`) | Transfers the solved 3D trajectory, signed curvature `k` (1/m, positive = right), and left/right road half-widths `rL, rR` (m) from the centerline/raceline. Resets `curIdx = 1`, `needFullSearch = true`, `pathAge = 0`, and triggers `rebuildSpeeds()`. |
+| `earthRallyDriver.setPath({...}, tailK)` | `rival/commands.lua` → `earthRallyDriver.lua` | **6-float-stride flat array** `{x, y, z, k, rL, rR, ...}` + optional `tailK` (1/m) | Transfers the solved 3D trajectory, signed curvature `k` (1/m, positive = right), left/right road half-widths `rL, rR` (m), and braking-discounted tail curvature `tailK` beyond truncated tile boundaries. Resets `curIdx = 1`, `needFullSearch = true`, `pathAge = 0`, re-anchors active quintic overtakes, and triggers `rebuildSpeeds()`. |
 | `earthRallyDriver.setObstacles({...})` | `rival.lua:1190-1215` → `earthRallyDriver.lua:513-523` | **4-float-stride flat array:** `{x, y, vx, vy, ...}` (`%.2f,%.2f,%.2f,%.2f`) or `nil` | Fallback obstacle list pushed at `SPEED_INTERVAL_S = 0.2 s` (expires after `OBSTACLE_TTL_S = 1.5 s` in `earthRallyDriver.lua:366-368`). Used only when `mapmgr.objects` is empty/unavailable. |
 | `earthRallyDriver.setParams({...})` | `rival.lua:903, 1164, 1178, 1661, 1779` → `earthRallyDriver.lua:498-510` | `{aggression, speedCap, avoidCars, debugDraw}` | Updates Custom AI parameters live. Re-runs `rebuildSpeeds()` only if `|Δaggression| >= 0.01` or `|ΔspeedCap| >= 0.5`. |
 | `earthRallyDriver.setActive(bool)` | `rival.lua:457, 840, 905, 1222, 1376, 1476, 1927, 1940` → `earthRallyDriver.lua:525-555` | `boolean` | Activates/deactivates Custom AI. On `true`: disables stock `ai.setMode('disabled')`, saves `gearboxMode`, switches to `'arcade'`. On `false`: zeroes inputs, restores `gearboxMode`, clears path/obstacles/telemetry. |
@@ -91,7 +91,7 @@ All GE→Vehicle commands are sent asynchronously via `pcall(obj.queueLuaCommand
 
 | API Call | Source Citation | Arguments | Purpose & Composition |
 |---|---|---|---|
-| `input.event(itype, val, 'FILTER_AI', nil, nil, nil, 'ai')` | `earthRallyDriver.lua:67-72` | `itype ∈ {'steering', 'throttle', 'brake', 'parkingbrake'}`, `val ∈ [-1,1]` or `[0,1]` | Drives the vehicle through BeamNG's standard AI input channel. Passing `source = 'ai'` allows `earthRallyAssist.lua:68` to intercept and scale `throttle * kt` and `brake * kb` transparently without touching player inputs or physics. |
+| `input.event(itype, val, 'FILTER_DIRECT', nil, nil, nil, 'ai')` | `earthRallyDriver.lua:101-107` | `itype ∈ {'steering', 'throttle', 'brake', 'parkingbrake'}`, `val ∈ [-1,1]` or `[0,1]` | Drives the vehicle directly with zero BeamNG smoother dead time while keeping `source = 'ai'` so `earthRallyAssist.lua:68` intercepts and scales `throttle * kt` and `brake * kb` transparently. |
 | `controller.mainController.setGearboxMode('arcade')` | `earthRallyDriver.lua:535, 544, 583` | `'arcade'` on activate/reset; `savedGearboxMode` on deactivate | Ensures automatic shifting while Custom AI drives (even if the player uses Realistic/Manual gearbox in Watch AI), then restores the player's prior `gearboxMode` when deactivated. |
 | `obj.debugDrawProxy:drawLine(a, b, col)` | `earthRallyDriver.lua:313-336` | `vec3` endpoints lifted `+0.35 m` in Z, RGBA `color` | Draws the active Custom AI lookahead (`curIdx - 1` to `curIdx + 35`) when `debugDraw ~= 'off'`: **red** (`b.v < a.v - 0.8`, braking), **yellow** (`|k| > 0.012`, cornering), **green** (straight/accel). |
 
@@ -111,8 +111,9 @@ The AngularJS UI (`app.js`) polls `earthRally_main.status()` every **250 ms** (`
 | **Cancel** (`app.js:54`) | `cancel()` | — | — | Both | Despawns rivals, releases freeze, finalizes Watch AI telemetry as `'cancelled'`. |
 | **Rivals `- / +`** (`app.js:58-60`) | `setRivalCount(n)` (`main.lua:410-414`) | `0` (Time Trial) | step `1`, `[0..5]` (`roster.MAX_RIVALS`) | Both | Locked during active stage. |
 | **Opponent Mode** (`app.js:61`) | `cycleOpponentMode` → `setOpponentMode(m)` (`main.lua:416-420`) | `'match'` | Cycles `match`, `mirror`, `D`, `C`, `B`, `A`, `S`, `X` | Both | Disabled when `rivalCount == 0` or active. |
-| **Watch AI** (`app.js:62`) | `watch()` → `begin(false, true)` | — | — | Both | Attaches AI directly to player's car (`owned = false`) and enables `aitest` telemetry. |
-| **Rival aggression** (`app.js:63-65`) | `setAggression(v)` (`rival.lua:34, 1635-1651`) | `1.0` | step `0.1`, `[0.3..2.0]` | **Both** | **Stock AI:** base aggression before `aggOffset` & curvature scheduling. **Custom AI:** clamped to `[0.60, 1.00]` as `skill`, scaling lateral grip (`aLat`) and throttle cap (`[0.75..1.00]`). |
+| **Watch AI** (`app.js:52`) | `watch()` → `begin(rivalCount > 0, true)` | — | — | Both | Attaches AI directly to player's car (`owned = false`), enables `aitest` telemetry, and also spawns `rivalCount` pack rivals when `rivalCount > 0`. |
+| **Log rival #1** (`app.js:53`) | `setLogRival(b)` (`main.lua`) | `false` (`Off`) | boolean (locked during active run) | **Both** | When On during a race, logs Rival #1 (`ctx.rival`) in the identical Watch-AI JSON schema with zero overhead when Off. |
+| **Rival aggression** (`app.js:54-56`) | `setAggression(v)` (`rival/config.lua`) | `1.00` | step `0.05`, `[0.30..2.00]` | **Both** | **Stock AI:** base aggression before `aggOffset` & curvature scheduling. **Custom AI:** clamped to `[0.60, 1.00]` as `skill`, scaling lateral grip (`aLat`) and throttle cap (`[0.75..1.00]`). |
 | **Straight agg bonus** (`app.js:66-68`) | `setParam('aggStraightBonus', v)` (`rival.lua:45, 1742-1751`) | `0.35` | step `0.05`, `[0.10..0.90]` | **Stock AI only** | Added to Stock AI aggression on straights/fast sweepers (`kappa <= 0.008`); ignored when `customDriver` or `rubberBand` is active (`rival.lua:1746`). |
 | **Avoid cars** (`app.js:69-70`) | `setAvoidCars(b)` (`rival.lua:37, 1654-1668`) | `true` (`On`) | boolean | **Both** | **Stock AI:** `ai.setAvoidCars('on'/'off')` + dynamic `awarenessForceCoef`. **Custom AI:** enables Path-Frenet obstacle shift & braking cap (`earthRallyDriver.lua:233`). |
 | **Racing line** (`app.js:71-72`) | `setRacingLine(b)` (`rival.lua:40, 1719-1732`) | `false` (`Off`) | boolean | **Both** | **Stock AI:** injects synthetic minimum-curvature nodes into `mapmgr.mapData` and zeroes `turnForceCoef`. **Custom AI:** switches `raceline.solve()` between full Out-In-Out QP (`centerlineOnly = false`) and smooth C2 centerline (`centerlineOnly = true`, `rival.lua:884`). |
@@ -149,10 +150,10 @@ When racing against $N > 1$ rivals (`main.lua:334-350`), each rival is assigned 
 
 ### 4.1 Zero-Overhead Gating
 
-Telemetry collection is strictly gated so normal Time Trials and multi-rival Races incur **zero** serialization, `queueGameEngineLua`, or `toGeo` overhead:
+Telemetry collection is strictly gated so normal Time Trials and multi-rival Races (with **Log rival #1** Off) incur **zero** serialization, `queueGameEngineLua`, or `toGeo` overhead:
 
-1. **GE activation (`main.lua:630-637`):** `rival.setTelemetry(true)` and `aitest.start(...)` are called **only** when `watchMode == true` at countdown zero, and torn down with `rival.setTelemetry(false)` on finish or cancel (`main.lua:101, 704`).
-2. **GE receive gate (`main.lua:504-506`, `rival.lua:1841-1846`):** `onDriverTelemetry` ignores callbacks unless `watchMode` and `ext.telemetryActive` are true.
+1. **GE activation (`main/session.lua`):** `st.loggingRival = st.watchMode or (st.raceMode and st.logRival)` is latched at countdown zero; `rival.setTelemetry(true)` and `aitest.start(...)` run only when `st.loggingRival` is true (reading Rival #1's own `getObjectByID(id)` model/config in race mode), and tear down on rival finish, rival lost, player finish (`'player_finished'`), or cancel.
+2. **GE receive gate (`main.lua`, `rival/config.lua`):** `onDriverTelemetry` ignores callbacks unless `st.loggingRival` and `ext.telemetryActive` are true.
 3. **GE poll & trace gate (`rival.lua:908, 1490`):** `map.objects[id].damage` polling and `ext.lastTrace` (`toGeo` conversion of every OSM node and raceline station) execute **only** when `ext.telemetryActive == true`.
 4. **Vehicle push gate (`earthRallyDriver.lua:338-339`):** `pushTelemetry()` begins with `if not telemetryEnabled then return end`, bypassing timer updates, `beamstate.damage` reads, `string.format`, and `obj:queueGameEngineLua` completely outside Watch AI.
 

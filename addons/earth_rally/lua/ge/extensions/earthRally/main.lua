@@ -51,6 +51,8 @@ local st = {
   opponentMode = 'match',
   raceMode = false,
   watchMode = false,
+  logRival = false,
+  loggingRival = false,
   lastWatchCrashes = 0,
   raceResult = nil,
   rivalDelta = nil,
@@ -100,15 +102,16 @@ local function release()
 end
 
 local function cancel(reason)
-  if st.watchMode and st.state == 'running' then
+  if st.loggingRival and st.state == 'running' then
     local tel = rival.telemetry()
-    aitest.finish('cancelled', st.elapsed, st.splits, tel.s, tel.total)
+    local splits = st.watchMode and st.splits or rival.status().splits
+    aitest.finish('cancelled', st.elapsed, splits, tel.s, tel.total)
   else
     aitest.cancel()
   end
-  rival.setTelemetry(false)
+  if st.loggingRival then rival.setTelemetry(false) end
   packMod.despawnRivals(ctx)
-  st.raceMode, st.watchMode, st.lastWatchCrashes = false, false, 0
+  st.raceMode, st.watchMode, st.loggingRival, st.lastWatchCrashes = false, false, false, 0
   local ok, why = release()
   st.previous, st.teleportDone, st.teleportTime, st.runVehicle = nil, nil, nil, nil
   st.alignPending, st.adhocTeleported = false, false
@@ -231,6 +234,7 @@ function M.status()
     routeReady = readyRoute, markerWarning = st.markerWarning,
     penalty = st.penalty, bestTime = best and best.time or nil, splitDelta = st.splitDelta, splitIndex = st.splitIndex,
     scoreWarning = st.scoreWarning, race = M.raceStatus(), watchMode = st.watchMode,
+    logRival = st.logRival, loggingRival = st.loggingRival,
     rivalCount = st.rivalCount, opponentMode = st.opponentMode, raceClass = st.raceClass, racePlayerPI = st.racePlayerPI,
     aggression = rs.aggression, avoidCars = rs.avoidCars, racing = rs.racing, rubberBand = rs.rubberBand,
     aiParams = rs.aiParams, pedalAssist = rs.pedalAssist, customDriver = rs.customDriver, racingLine = rs.racingLine,
@@ -259,6 +263,11 @@ end
 function M.setOpponentMode(mode)
   if not roster.MODES[mode] then return false, 'Invalid opponent mode.' end
   st.opponentMode = mode
+  return true
+end
+
+function M.setLogRival(value)
+  st.logRival = value and true or false
   return true
 end
 
@@ -299,7 +308,7 @@ function M.onRivalStalePath(vehId)
   if #st.rivals == 0 then rival.requestReplan(vehId) end
 end
 function M.onDriverTelemetry(vehId, drvSt)
-  if st.watchMode then rival.onDriverTelemetry(vehId, drvSt) end
+  if st.loggingRival then rival.onDriverTelemetry(vehId, drvSt) end
 end
 
 function M.onVehicleSwitched(oldId, newId)
@@ -380,7 +389,7 @@ function M.onExtensionUnloaded()
   aitest.cancel()
   packMod.despawnRivals(ctx)
   startzone.clear()
-  st.raceMode, st.watchMode, st.lastWatchCrashes = false, false, 0
+  st.raceMode, st.watchMode, st.loggingRival, st.lastWatchCrashes = false, false, false, 0
   local ok, why = release()
   if not ok and log then log('E', 'earthRally', why) end
 end

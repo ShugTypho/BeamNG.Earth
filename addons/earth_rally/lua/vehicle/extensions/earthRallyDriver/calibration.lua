@@ -151,6 +151,29 @@ function M.updateOnlineCalibration(st, speed, up, steerStep)
   end
 end
 
+-- Online braking capability calibration: learns if a vehicle's real straight-line braking (e.g. non-ABS
+-- or rear-unloaded race brakes) falls short of nominal 0.90*aLat, scaling `st.brkScale` down in [0.55, 1.0].
+-- Returns true when `st.brkScale` shifted enough to warrant rebuilding the speed profile.
+function M.updateBrakeCalibration(st, cfg, dt, speed, brake, kHere, pitchSin)
+  local prevSpd = st.prevSpd
+  st.prevSpd = speed
+  if not (prevSpd and dt and dt > 0.002 and dt < 0.15) then return false end
+  if brake < 0.85 or speed < 10.0 or math.abs(kHere or 0.0) > 0.012 then return false end
+  local nom = st.nomABrk or 0.0
+  if nom < 2.0 then return false end
+  -- Convert observed decel to flat-equivalent tire braking (pitchSin < 0 when nose-down downhill).
+  local flatDecel = (prevSpd - speed) / dt - cfg.G * clamp(pitchSin or 0.0, -0.30, 0.30)
+  if flatDecel < 2.5 or flatDecel > nom * 1.35 then return false end
+  local ratio = clamp(flatDecel / nom, 0.55, 1.0)
+  local cur = st.brkScale or 1.0
+  local tau = ratio < cur and 0.8 or 4.0
+  st.brkScale = cur + clamp(dt / tau, 0.0, 0.25) * (ratio - cur)
+  if math.abs(st.brkScale - (st.lastBrkScale or 1.0)) >= 0.06 then
+    return true
+  end
+  return false
+end
+
 function M.readRawMu()
   local raw = (obj and obj.getStaticFrictionCoef and obj:getStaticFrictionCoef()) or nil
   if type(raw) ~= 'number' or raw ~= raw or raw <= 0 then return nil end

@@ -1,6 +1,6 @@
 # Vehicle Controller & Pedal Assist Reference
 
-This document is the complete technical reference for the vehicle-side Custom AI racing controller (`earthRallyDriver.lua` and its internal submodules `earthRallyDriver/calibration.lua`, `earthRallyDriver/speedplan.lua`, and `earthRallyDriver/navigation.lua`) and the composable per-axle pedal assist (`earthRallyAssist.lua`) in **BeamNG.Earth Rally**.
+This document is the complete technical reference for the vehicle-side Custom AI racing controller (`earthRallyDriver.lua` and its internal submodules `earthRallyDriver/calibration.lua`, `earthRallyDriver/speedplan.lua`, `earthRallyDriver/navigation.lua`, and `earthRallyDriver/overtake.lua`) and the composable per-axle pedal assist (`earthRallyAssist.lua`) in **BeamNG.Earth Rally**.
 
 Every sign convention, constant, control equation, and filter behavior below is verified directly against the extension source files and BeamNG.drive's stock vehicle Lua implementation (`ai.lua`, `esc.lua`, `input.lua`).
 
@@ -8,7 +8,7 @@ Every sign convention, constant, control equation, and filter behavior below is 
 
 ## Architecture & Control-Loop Overview
 
-When Custom AI is enabled on a vehicle (`earthRallyDriver.setActive(true)`), stock `ai.lua` is disabled (`ai.setMode('disabled')`) and `earthRallyDriver.lua` tracks the 3D racing trajectory pushed from Game Engine (`rival.lua` / `raceline.lua`) directly in vehicle Lua at graphics-frame rate (`updateGFX(dt)`). All actuator commands are emitted through `input.event(..., 'FILTER_AI', ..., 'ai')`, allowing `earthRallyAssist.lua` to intercept and modulate AI throttle and brake commands cleanly on top of **both** Stock AI and Custom AI with zero physics hacks.
+When Custom AI is enabled on a vehicle (`earthRallyDriver.setActive(true)`), stock `ai.lua` is disabled (`ai.setMode('disabled')`) and `earthRallyDriver.lua` tracks the 3D racing trajectory pushed from Game Engine (`rival.lua` / `raceline.lua`) directly in vehicle Lua at graphics-frame rate (`updateGFX(dt)`). All actuator commands are emitted through `input.event(..., 'FILTER_DIRECT', ..., 'ai')` (avoiding `'FILTER_AI'`'s redundant smoother dead time since `earthRallyDriver` already runs continuous proportional/feedforward pedals and its own `STEER_RATE_LIMIT = 8.0`), while `source = 'ai'` allows `earthRallyAssist.lua` to intercept and modulate AI throttle and brake commands cleanly on top of **both** Stock AI and Custom AI with zero physics hacks.
 
 ```mermaid
 flowchart LR
@@ -73,7 +73,7 @@ BeamNG.drive uses a right-handed 3D world frame with $+z$ pointing vertically up
 | Horizontal right unit vector `(rx, ry)` | `(fy, -fx)` (equals $\hat{f} \times \hat{z}$) | Vehicle's **right** side | Vehicle's **left** side | `earthRallyDriver.lua:350` |
 | Forward speed `vFwd` | `vel.x * fx + vel.y * fy` | Moving forward | Reversing | `earthRallyDriver.lua:352` |
 | Lateral velocity `vLat` | `vel.x * rx + vel.y * ry` | Velocity component to the **right** | Velocity component to the **left** | `earthRallyDriver.lua:353` |
-| Path unit tangent `(tx, ty)` | `(b.x - a.x, b.y - a.y) / segLen` | Forward along path ($+s$) | Backward along path | `earthRallyDriver.lua:226-228` |
+| Path unit tangent `(tx, ty)` | Blended central-difference vertex tangents across `[bestI, bestI + 1]` via `bestT` | Forward along path ($+s$), $C^0$ continuous across 5 m stations | `earthRallyDriver/navigation.lua` |
 | Path rightward normal `(nx, ny)` | `(ty, -tx)` | **Right** of path centerline | **Left** of path centerline | `earthRallyDriver.lua:365` |
 | Vehicle path offset `carLat` | `(pos.x - cx)*nx + (pos.y - cy)*ny` | Car is **right** of path | Car is **left** of path | `earthRallyDriver.lua:368` |
 | Cross-track error `eY` | `-carLat + avoidShift` | Target (path + shift) is **right** of front axle | Target is **left** of front axle | `earthRallyDriver.lua:372` |
@@ -81,7 +81,7 @@ BeamNG.drive uses a right-handed 3D world frame with $+z$ pointing vertically up
 | Reference curvature `kRef` | Sampled from `path[i].k` at `sAt + curvLead` | **Right-hand (CW)** bend | **Left-hand (CCW)** bend | `earthRallyDriver.lua:378-379, 382, 396-397` |
 | Yaw angular velocity `obj:getYawAngularVelocity()` | BeamNG native vehicle API | Turning **right / CW** (viewed from above) | Turning **left / CCW** | `earthRallyDriver.lua:381`; verified in `esc.lua:288, 314-317` |
 | Body slip angle `betaRight` | `atan2(vLat, speed)` (for `speed > 5.0`) | Velocity vector points **right** of nose (tail out right / left-turn oversteer) | Velocity vector points **left** of nose (tail out left / right-turn oversteer) | `earthRallyDriver.lua:385` |
-| Steering input `input.event('steering', val, ...)` | Normalized `[-1, 1]` with `'FILTER_AI'` | Steer **right** | Steer **left** | `earthRallyDriver.lua:71, 394-403`; verified in `ai.lua:437, 489-490, 821` |
+| Steering input `input.event('steering', val, ...)` | Normalized `[-1, 1]` with `'FILTER_DIRECT'` (`source = 'ai'`) | Steer **right** | Steer **left** | `earthRallyDriver.lua:101-107` |
 
 ### Stock BeamNG Verification Notes
 
@@ -151,7 +151,10 @@ Reference implementation: `earthRallyDriver.lua` (`CFG`, `updateGFX` μ-poll), `
 2. **Single calibrated grip & difficulty law (`earthRallyDriver.lua:256-278`)**:
    $$\text{skill} = \operatorname{clamp}(\text{aggression},\; 0.60,\; 1.00)$$
    $$a_{\text{lat}} = \min\!\big(\mu_{\text{smooth}} \cdot g \cdot \text{BASE\_GRIP} \cdot \text{skill},\; a_{\text{SSF}}\big)$$
-   $$a_{\text{brk}} = 0.90 \, a_{\text{lat}}, \qquad \text{currentABrk} = \max(0.8,\; a_{\text{brk}})$$
+   $$a_{\text{brk}} = 0.90 \, a_{\text{lat}} \cdot \text{brkScale}, \qquad \text{currentABrk} = \max(0.8,\; a_{\text{brk}})$$
+   where `brkScale` $\in [0.55, 1.0]$ is learned online by `calibration.updateBrakeCalibration()` whenever straight-line hard braking (`brk >= 0.85`, `|k| < 0.012`, `speed > 10 m/s`) achieves less flat-equivalent deceleration than nominal `0.90 * aLat` (adapting automatically for non-ABS or rear-unloaded race brakes without slowing down modern ABS cars).
+   - **Truncated-tile tail cap**: If GE passes `tailK > 0` via `setPath(flat, tailK)`, `v2[n]` is capped to `aLat / tailK` before the backward pass so the car brakes smoothly for corners hiding beyond a streamed tile boundary.
+   - **Steep downhill weight-transfer margin**: On descents steeper than `-4%` (`sinTheta < -0.04`), `bBase` is scaled by `1.0 + 1.2 * sinTheta` on top of the `-g·sinθ` gravity term to account for rear-axle nose-dive unloading.
    $$\text{throttleCap} = 0.75 + (1.00 - 0.75)\,\frac{\text{skill} - 0.60}{1.00 - 0.60}$$
    $$a_{\text{acc}} = \min(1.10 \, a_{\text{lat}},\; 14.0) \cdot \text{throttleCap}$$
    $$v_{\text{top}} = \max\!\left(5.0,\; \min(\text{speedCap},\; 80.0)\right)$$
@@ -234,12 +237,10 @@ $$u_{\text{raw}} = \operatorname{clamp}\!\left(\frac{\delta}{\delta_{\max}},\; -
 - **Term 4 (Local Yaw-Rate Damping)**: Tracks local path yaw rate $v k_{\text{here}}$ rather than previewed $v \kappa_{\text{ref}}$, damping chassis oscillation without firing premature turn-in or pre-exit steering kicks.
 - **Term 5 (High-Passed Transient Slip Catch)**: Filters out steady-state cornering slip (especially $-3^\circ$ to $-8^\circ$ on sweepers and gravel) so steady cornering has zero countersteer bias while snap oversteer is still caught immediately.
 
-### Why `'FILTER_AI'` Is Used Instead of `FILTER_DIRECT`
+### Why `'FILTER_DIRECT'` Is Used for Custom AI (`driveCar`)
 
-Verified directly in BeamNG's stock `input.lua:591-656`:
-
-- **`FILTER_DIRECT` (`input.lua:591-614`)**: Applies steering-wheel angle-matching (`lockType`, `vehicleSteeringWheelLock`) and runs `inputStabilization(ival, dt, filter)`, which injects player-facing oversteer/understeer assists and speed-sensitive filtering meant for human wheel/gamepad users.
-- **`'FILTER_AI'` (`input.lua:639-646`)**: Bypasses angle-matching and `inputStabilization` completely. For steering, it applies only a clean rate-capped smoother (`e.smootherPAD:getWithRateCapped(ival, dt, 4 * rateMult)`) and writes `electrics.values.steeringUnassisted = ival`; for throttle, brake, and parking brake, it passes the raw value straight through (`ival = e.val or 0`). It also avoids polluting player input-method telemetry (`input.lua:652-656`).
+- Stock `ai.lua` passes `'FILTER_AI'`, which applies BeamNG's internal rate-capped steering smoother (`4 * rateMult`) and pedal smoothing.
+- Because `earthRallyDriver.lua` now blends vertex tangents smoothly in `navigation.lua` (eliminating 5 m waypoint `psiE` steps), runs its own `STEER_RATE_LIMIT = 8.0` chatter guard, uses continuous proportional/feedforward pedals, and composes with physics-rate `earthRallyAssist.lua` (which keys on `source == 'ai'`), all 4 axes emit `'FILTER_DIRECT'` with `source = 'ai'` to eliminate double-smoother dead time.
 
 ---
 
@@ -290,46 +291,17 @@ Let $dv = v_{\text{target}} - v_{\text{fwd}}$. Branches are evaluated in strict 
 
 ---
 
-## 6. Path-Frenet Obstacle Avoidance (`checkObstacles`)
+## 6. Wheel-to-Wheel Overtaking Planner (`earthRallyDriver/overtake.lua`)
 
-Reference implementation: `earthRallyDriver/navigation.lua` (`checkObstacles`) and `earthRallyDriver.lua` (`CFG`, `setObstacles`, `updateGFX`).
+Reference implementation: `earthRallyDriver/overtake.lua` (`update`, `rolloutPassZone`, `evalQuintic`) and `earthRallyDriver/navigation.lua` (`projectInRange`).
 
-### Live Obstacle Sources & TTL
-
-1. **Primary source — `mapmgr.objects` (`earthRallyDriver.lua:247-259`)**: Reads every other vehicle (`oid ~= selfId`) directly from BeamNG's vehicle-side `mapmgr.objects` table (`o.pos`, `o.vel`). This covers traffic vehicles, active rivals, and finished/parked rivals with zero GE-to-vehicle round-trip latency.
-2. **Fallback source — GE `obstacles` (`earthRallyDriver.lua:260-262, 325-328, 469-480`)**: If `mapmgr.objects` yields no entries, falls back to the flat `{x, y, vx, vy, ...}` array pushed via `M.setObstacles(flat)`. Snapshots expire after `OBSTACLE_TTL_S = 1.5 s` so ghost cars never linger after GE stops pushing.
-
-### Path-Frenet Projection & Dynamic Check Horizon
-
-Each obstacle $(x_o, y_o, v_{ox}, v_{oy})$ is projected onto the active racing path using `projectPoint(o.x, o.y, curIdx, false)` (`earthRallyDriver.lua:273`). Doing avoidance in the **curved path Frenet frame** $(s, n)$ rather than straight-line Euclidean coordinates means the AI accurately detects stopped cars hidden around blind corners.
-
-Obstacles are filtered to:
-- Corridor distance: $d_o^2 < 100\text{ m}^2$ (within $10\text{ m}$ of the path centerline).
-- Longitudinal window: $\text{along} = s_o - s_{\text{car}} \in (-4.0,\; 120.0)\text{ m}$ (`AVOID_DIST_MAX = 120.0`).
-
-For each candidate, `checkObstacles` computes:
-
-$$o_{\text{lat}} = (\mathbf{p}_o - \mathbf{c}_o)\cdot \hat{\mathbf{n}}_o, \qquad \text{rightRel} = o_{\text{lat}} - \text{carLat}, \qquad v_o = \max(0,\; \mathbf{v}_o \cdot \hat{\mathbf{t}}_o)$$
-
-$$d_{\text{stop}} = \frac{\max(0,\; v_{\text{fwd}}^2 - v_o^2)}{2 \cdot (0.75\, a_{\text{brk}})} + d_{\text{gap}} + 6.0, \qquad d_{\text{check}} = \min\!\big(120.0,\; \max(20.0,\; d_{\text{stop}})\big)$$
-
-where $d_{\text{gap}} = \text{AVOID\_STOP\_GAP} = 7.5\text{ m}$ and the $0.75$ factor provides a 25% braking safety margin. An obstacle is active when $\text{along} < d_{\text{check}}$ and $|\text{rightRel}| < \text{AVOID\_LAT\_MAX}$ (`2.6 m`).
-
-### Room-Based Side Selection & Current-Separation Braking
-
-1. **Corridor-clamped lateral shift (`earthRallyDriver.lua:268-270, 286-296`)**:
-   Using `halfCar = 1.05 m`, the drivable shift bounds relative to the racing line are:
-   $$\text{maxLeftShift} = -\max(0,\; r_L - 1.05), \qquad \text{maxRightShift} = \max(0,\; r_R - 1.05)$$
-   For the closest overlapping obstacle (smallest $|\text{along}|$):
-   $$\text{roomRight} = \text{maxRightShift} - o_{\text{lat}}, \qquad \text{roomLeft} = o_{\text{lat}} - \text{maxLeftShift}$$
-   The car defaults to passing on the side it is already biased toward (`wantRight = rightRel < 0`), but flips to the opposite side if the preferred side has `< 2.1 m` of room and the opposite side has strictly more room. The requested shift is `clamp(oLat ± 2.6, maxLeftShift, maxRightShift)`.
-2. **Current-separation clearance & physics `safeV` (`earthRallyDriver.lua:297-302`)**:
-   $$\text{cleared} \iff |\text{rightRel}| \ge 2.3\text{ m}$$
-   If $\text{along} > 0$ and $(\neg\text{cleared} \lor \text{along} < d_{\text{gap}} + 2.0)$:
-   $$d_{\text{rem}} = \max(0,\; \text{along} - 7.5), \qquad v_{\text{safe}} = \sqrt{\max\!\left(0,\; v_o^2 + 2 \cdot (0.75\, a_{\text{brk}}) \cdot d_{\text{rem}}\right)}$$
-   The minimum `safeV` across all blocking obstacles is returned as `avoidCap`, which can reach **$0\text{ m/s}$** when approaching a parked/crashed car ($v_o = 0$, $\text{along} \le 7.5\text{ m}$).
-
-> **Why `cleared` uses `rightRel` (not `latShift`) / what breaks without it:** Judging clearance on the *requested* lateral shift would cause the AI to think it is already clear the instant it starts steering around a stopped car, releasing the brakes too early and clipping the obstacle's rear bumper. Judging on **current** `|rightRel| >= 2.3` guarantees braking starts immediately when blocked and only releases once the car has physically moved clear.
+### 4-Tier Architecture
+1. **Physics-Constrained 2.5 s Frenet Rollout (`rolloutPassZone`)**: Projects nearby vehicles from `mapmgr.objects` (or GE fallback `st.obstacles`) into $(s_o, d_o)$ via `projectInRange`, rejects opposite-direction switchback traffic (`dot < -0.3`), and rolls out 10 × 0.25 s steps clamped to `path` speed and road corridor to measure minimum pass-zone clearance (`roomL`, `roomR`) and peak curvature (`maxK`).
+2. **Tactical State Machine & Hysteresis**: Transitions cleanly between `RACELINE`, `TRAILING`, `OVERTAKING_LEFT`, `OVERTAKING_RIGHT`, and `MERGING`, with `SIDE_LOCK_S = 1.25 s` side-choice lock, hairpin initiation block (`|k| > 0.045` for moving rivals), and a side-by-side "leave-a-car-width" overlap rule (`-6.5 m .. +3.5 m`). In `TRAILING` mode, holds the clamped racing line (`0.0`) instead of chasing rival lateral wander.
+3. **$C^2$ Hermite Quintic Lateral Trajectory**: Generates smooth $(d(s), d'(s), d''(s))$ polynomials over speed-scaled lane-change length `clamp(v*1.5, 18, 45) m`, feeding `d` into `eY`, `atan(d')` into `psiE` (kept separate from `psiPath` so longitudinal hairpin guards don't false-trip), and `d''` into `kHereEff`/`kRefEff`. Applies an 8% off-line cornering speed discount when `|avoidShift| > 1.2 m` in bends (`|k| > 0.008`).
+4. **Consistent 6 m Road Clearance & Hard Braking Safety Net**:
+   - Uses `HALF_CAR = 0.95 m`, `EDGE_PAD = 0.0 m`, and matched `MIN_PASS_ROOM = HARD_BRAKE_LAT = 1.90 m` (`STAY_PASS_ROOM = 1.75 m` hysteresis) so committed overtakes on 6.0 m OSM roads never deadlock against the hard brake.
+   - `followGap(cfg, vFwd, oSpdS)` uses a tight crawl gap (`4.2 + 0.3*vFwd` below `5 m/s` so grid launches roll off immediately behind 8 m spawns), `5.0 m` for moving rivals (`> 3 m/s`), and `AVOID_STOP_GAP = 7.5 m` for stopped/crashed obstacles.
 
 ---
 

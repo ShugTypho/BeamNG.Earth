@@ -22,6 +22,7 @@ angular.module('beamng.apps')
         '<div ng-if="data.state === \'countdown\'">Starting in {{ data.countdown }}</div>' +
         '<div ng-if="data.state === \'running\'">Checkpoint {{ data.nextCheckpoint }} / {{ data.checkpointCount }}</div>' +
         '<div ng-if="data.watchMode" style="color:#7dd3fc">Watching AI &middot; crashes: {{ data.aiTest.crashes || 0 }}</div>' +
+        '<div ng-if="data.loggingRival && !data.watchMode" style="color:#7dd3fc">Logging Rival #1 &middot; crashes: {{ data.aiTest.crashes || 0 }}</div>' +
         '<div ng-if="data.race.active && data.race.count > 1" style="font-weight:bold">' +
           'Pos {{ data.race.position }} / {{ data.race.total }}' +
           '<span ng-if="data.race.aheadGap != null"> &middot; {{ formatGap(data.race.aheadGap) }}</span>' +
@@ -59,10 +60,11 @@ angular.module('beamng.apps')
             '{{ rivalCount() === 0 ? \'0 (Time Trial)\' : rivalCount() }} ' +
             '<button ng-click="setRivalCount(1)" ng-disabled="busy || active">+</button> ' +
             '<button ng-click="cycleOpponentMode()" ng-disabled="busy || active || rivalCount() === 0">{{ opponentModeLabel() }}</button></div>' +
-          '<div style="margin:4px 0"><button ng-click="action(\'watch\')" ng-disabled="busy || !canStart()">Watch AI</button></div>' +
-          '<div>Rival aggression: <button ng-click="setAggression(-0.1)" ng-disabled="busy">-</button> ' +
-            '{{ (data.aggression != null ? data.aggression : 1.0) | number:1 }} ' +
-            '<button ng-click="setAggression(0.1)" ng-disabled="busy">+</button></div>' +
+          '<div style="margin:4px 0"><button ng-click="action(\'watch\')" ng-disabled="busy || !canStart()">Watch AI</button> ' +
+            '<button ng-click="toggleLogRival()" ng-disabled="busy || active">Log rival #1: {{ data.logRival ? \'On\' : \'Off\' }}</button></div>' +
+          '<div>Rival aggression: <button ng-click="setAggression(-0.05)" ng-disabled="busy">-</button> ' +
+            '{{ (data.aggression != null ? data.aggression : 1.0) | number:2 }} ' +
+            '<button ng-click="setAggression(0.05)" ng-disabled="busy">+</button></div>' +
           '<div>Straight agg bonus: <button ng-click="stepParam(\'aggStraightBonus\', -0.05)" ng-disabled="busy">-</button> ' +
             '{{ aiParam(\'aggStraightBonus\', 0.35) | number:2 }} ' +
             '<button ng-click="stepParam(\'aggStraightBonus\', 0.05)" ng-disabled="busy">+</button></div>' +
@@ -252,7 +254,7 @@ angular.module('beamng.apps')
       }
       scope.setAggression = function (step) {
         var current = scope.data.aggression != null ? Number(scope.data.aggression) : 1.0
-        var next = Math.round((current + step) * 10) / 10
+        var next = Math.round((current + step) * 100) / 100
         if (isFinite(next)) call('setAggression', Math.max(0.3, Math.min(2.0, next)))
       }
       scope.toggleAvoidCars = function () {
@@ -266,6 +268,9 @@ angular.module('beamng.apps')
       }
       scope.toggleCustomDriver = function () {
         call('setCustomDriver', scope.data.customDriver ? 'false' : 'true')
+      }
+      scope.toggleLogRival = function () {
+        call('setLogRival', scope.data.logRival ? 'false' : 'true')
       }
       scope.toggleAiLab = function () {
         scope.showAiLab = !scope.showAiLab

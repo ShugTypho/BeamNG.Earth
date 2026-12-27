@@ -280,6 +280,12 @@ After building a new chain, if `not stalled` and `rawIds[#rawIds] == lastTail`, 
 
 > **Why it exists / what breaks without it:** When the rival approaches the far edge of the streamed terrain block, `activeEnd - s <= horizon` becomes true on every 1 s tick even though no new road nodes have streamed in yet. Without the `lastTail` guard, `steer()` would repeatedly re-solve `raceline.lua` and re-issue `ai.driveUsingPath` / `earthRallyDriver.setPath` with the exact same endpoint every second, causing mid-corner steering glitches.
 
+### 4.3a Custom AI Truncated-Tile Guards (`rival/steering.lua`, `rival/track.lua`)
+
+Because BeamNG.Earth streams the navgraph around the **player**, an owned Custom AI rival that pulls ahead of the player can encounter a truncated tile boundary:
+- **Regressive-replan guard (`rival/steering.lua`)**: When `customDriver` is active, not stalled, and still has `st.planEnd > s + 40 m` of runway, any replan whose `endS < st.planEnd - 15 m` is rejected (preserving the longer active path and sending a heartbeat instead of truncating an upcoming corner).
+- **Scale-invariant `tailK` end-of-path cap (`track.tailCurvature(track, endS)`)**: Scans `0..100 m` beyond `endS` and computes the braking-discounted effective curvature $k_{\text{eff}} = \max_d \frac{k(\text{endS}+d)}{1 + 1.6\,d\,k(\text{endS}+d)}$ (disabled within 5 m of stage finish), passed as the second argument to `earthRallyDriver.setPath(flat, tailK)` so `speedplan.lua` caps $v_n^2 \le a_{\text{lat}} / k_{\text{eff}}$ automatically across any vehicle `mu`/`skill`.
+
 ### 4.4 Heartbeat & Non-Replan Prefix Trimming (`rival.lua:1013-1065, 1132-1152`)
 
 When `needReplan == false` (cruising on an existing valid plan):

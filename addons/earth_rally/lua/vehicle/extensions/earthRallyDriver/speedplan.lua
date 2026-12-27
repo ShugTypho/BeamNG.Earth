@@ -28,7 +28,11 @@ function M.rebuildSpeeds(st, cfg, calibration)
       'earthRallyDriver: rawMu=%.3f skill=%.2f aLat=%.2f m/s2 (%.2f g) ssfCap=%s kF=%.4f aero=%.5f',
       mu, skill, aLat, aLat / cfg.G, st.rolloverALat and string.format('%.2f', st.rolloverALat) or 'off', kFrontEff, st.aeroDownCoef))
   end
-  local aBrk = aLat * 0.90
+  local nomABrk = aLat * 0.90
+  st.nomABrk = nomABrk
+  local brkScale = clamp(st.brkScale or 1.0, 0.55, 1.0)
+  st.lastBrkScale = brkScale
+  local aBrk = nomABrk * brkScale
   st.currentABrk = math.max(0.8, aBrk)
   local skillFrac = (skill - cfg.SKILL_MIN) / (cfg.SKILL_MAX - cfg.SKILL_MIN)
   st.currentThrottleCap = cfg.THROTTLE_CAP_MIN + (1.0 - cfg.THROTTLE_CAP_MIN) * skillFrac
@@ -117,7 +121,12 @@ function M.rebuildSpeeds(st, cfg, calibration)
     return math.sqrt(math.max(0.0, 1.0 - u * u))
   end
 
-  -- Backward braking pass (far end keeps its corner-limited speed, never brakes to 0 on rolling windows).
+  -- Cap far-end speed for corners hiding beyond a truncated map-tile boundary (scale-invariant in mu/skill).
+  if st.tailK and st.tailK > 1e-5 then
+    v2[n] = math.min(v2[n], aLat / st.tailK)
+  end
+
+  -- Backward braking pass (far end keeps its corner/tail-limited speed, never brakes to 0 on rolling windows).
   -- Downhill (sinTheta < 0) reduces net braking decel by |G * sinTheta|; uphill gets a modest capped bonus.
   for i = n - 1, 1, -1 do
     local ds = math.max(0.1, path[i + 1].s - path[i].s)
@@ -125,7 +134,8 @@ function M.rebuildSpeeds(st, cfg, calibration)
     local sGrade = sinTheta[i]
     local b = bBase
     if sGrade < 0.0 then
-      b = math.max(math.min(1.0, bBase * 0.5), bBase + cfg.G * sGrade)
+      local dhWeight = sGrade < -0.04 and (1.0 + 1.2 * sGrade) or 1.0
+      b = math.max(math.min(1.0, bBase * 0.5), bBase * dhWeight + cfg.G * sGrade)
     elseif sGrade > 0.0 then
       b = bBase + 0.5 * cfg.G * sGrade
     end

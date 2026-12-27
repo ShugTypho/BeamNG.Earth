@@ -49,7 +49,7 @@ local function vehicleWidth(obj)
   return carW
 end
 
-local function solveAndSendCustomDriver(cfg, cmdMod, pathMod, st, a, obj, nodes, rlIds, src, s, pos, speed, cap)
+local function solveAndSendCustomDriver(cfg, cmdMod, pathMod, st, a, obj, nodes, rlIds, src, s, pos, speed, cap, tailK)
   local carW = vehicleWidth(obj)
   local pinStart = nil
   local dirVec = obj.getDirectionVector and obj:getDirectionVector()
@@ -113,7 +113,7 @@ local function solveAndSendCustomDriver(cfg, cmdMod, pathMod, st, a, obj, nodes,
       launchCmd = string.format('; earthRallyDriver.launchAtTargetSpeed(%.2f)', lp.scale or cfg.RESPAWN_SPEED_SCALE)
     end
   end
-  cmdMod.command(obj, cmdMod.buildCustomDriverCommand(cfg, st, flat, skill, cap, launchCmd))
+  cmdMod.command(obj, cmdMod.buildCustomDriverCommand(cfg, st, flat, skill, cap, launchCmd, tailK))
   st.rlCommitted, st.rlCommittedEndS, st.rlForceStart = nil, nil, false
   st.ext.lastReplanS = s
   if st.ext.telemetryActive and a.toGeo then
@@ -282,23 +282,30 @@ function M.steer(cfg, trackMod, cmdMod, pathMod, st, a, obj, s, pos, speed, cap,
       return
     end
     st.ext.emptyChainCount = 0
-    if not stalled and st.lastTail and rawIds[#rawIds] == st.lastTail then
+    local regressiveCustom = st.customDriver and not stalled and st.planEnd and st.planEnd > s + 40
+      and endS and endS < st.planEnd - 15
+    if regressiveCustom then
       needReplan = false
-    end
-    if stalled then st.rlForceStart = true end
-    st.planEnd = endS
-    st.lastRawIds = rawIds
-    st.lastChain = table.concat(chain, ',')
-    st.lastTail = rawIds[#rawIds]
-    local rlIds = fullIds or rawIds
-    if st.customDriver then
-      if needReplan then
-        solveAndSendCustomDriver(cfg, cmdMod, pathMod, st, a, obj, nodes, rlIds, src, s, pos, speed, cap)
+    else
+      if not stalled and st.lastTail and rawIds[#rawIds] == st.lastTail then
+        needReplan = false
       end
-    elseif st.racingLine and src ~= 'sample' and #rlIds >= 2 then
-      rlAppendPts, rlDoRestart = updateStockRacingLine(cfg, trackMod, pathMod, st, a, obj, nodes, rlIds, s, pos, speed, endS)
-    elseif not st.racingLine then
-      st.rlCommitted, st.rlCommittedEndS, st.rlForceStart = nil, nil, false
+      if stalled then st.rlForceStart = true end
+      st.planEnd = endS
+      st.lastRawIds = rawIds
+      st.lastChain = table.concat(chain, ',')
+      st.lastTail = rawIds[#rawIds]
+      local rlIds = fullIds or rawIds
+      if st.customDriver then
+        if needReplan then
+          local tailK = trackMod.tailCurvature(st.track, endS)
+          solveAndSendCustomDriver(cfg, cmdMod, pathMod, st, a, obj, nodes, rlIds, src, s, pos, speed, cap, tailK)
+        end
+      elseif st.racingLine and src ~= 'sample' and #rlIds >= 2 then
+        rlAppendPts, rlDoRestart = updateStockRacingLine(cfg, trackMod, pathMod, st, a, obj, nodes, rlIds, s, pos, speed, endS)
+      elseif not st.racingLine then
+        st.rlCommitted, st.rlCommittedEndS, st.rlForceStart = nil, nil, false
+      end
     end
   elseif st.lastRawIds and #st.lastRawIds > 2 then
     local mp = rawget(_G, 'map')

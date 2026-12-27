@@ -49,7 +49,7 @@ function M.begin(ctx, withRival, withWatch)
   st.countdown, st.elapsed, st.nextCheckpoint, st.previous = ctx.CFG.COUNTDOWN, 0, 1, nil
   ctx.resetResult()
   st.runBest = (not stage.adhoc) and ctx.scores.best(stage) or nil
-  st.raceMode, st.watchMode, st.lastWatchCrashes, st.rivalWait = false, false, 0, 0
+  st.raceMode, st.watchMode, st.loggingRival, st.lastWatchCrashes, st.rivalWait = false, false, false, 0, 0
   ctx.packMod.despawnRivals(ctx)
   if withRival or withWatch then
     local track = adhocTrack
@@ -125,7 +125,7 @@ function M.stepCountdown(ctx, a, v, dtReal, dtSim)
     local ok, why = ctx.release()
     if not ok then
       ctx.packMod.despawnRivals(ctx)
-      st.raceMode, st.watchMode, st.lastWatchCrashes = false, false, 0
+      st.raceMode, st.watchMode, st.loggingRival, st.lastWatchCrashes = false, false, false, 0
       st.state, st.message = 'idle', why .. ' Press Cancel to retry.'
       return
     end
@@ -135,12 +135,19 @@ function M.stepCountdown(ctx, a, v, dtReal, dtSim)
         if not okR then ctx.cancel('Stage cancelled: ' .. whyR) return end
       end
     end
-    if st.watchMode then
-      local model = v.JBeam or (v.getJBeamFilename and v:getJBeamFilename())
+    st.loggingRival = st.watchMode or (st.raceMode and st.logRival)
+    if st.loggingRival then
+      local logVeh = v
+      if not st.watchMode then
+        local rid = ctx.rival.status().id
+        local rv = rid and rawget(_G, 'getObjectByID') and getObjectByID(rid) or nil
+        if rv then logVeh = rv end
+      end
+      local model = logVeh.JBeam or (logVeh.getJBeamFilename and logVeh:getJBeamFilename())
       local stg = st.activeStage or st.list[st.selected]
       local meta = ctx.aitestLib.routeMeta(stg and stg.name, ctx.rival.track())
       ctx.rival.setTelemetry(true)
-      ctx.aitest.start(stg and stg.name, { model = model, config = v.partConfig }, ctx.rival.aiConfig(), meta)
+      ctx.aitest.start(stg and stg.name, { model = model, config = logVeh.partConfig }, ctx.rival.aiConfig(), meta)
       st.lastWatchCrashes = 0
     end
     st.adhocTeleported = false
@@ -160,7 +167,7 @@ function M.stepRunning(ctx, a, dtReal, dtSim)
       local okR, whyR = r.update(a, dtReal, dtSim, p, beforeTime, nearby)
       if not okR then st.rivalNote = whyR end
     end
-    if st.watchMode then
+    if st.loggingRival then
       local tel = ctx.rival.telemetry()
       while tel.crashes > st.lastWatchCrashes do
         ctx.aitest.noteCrash()
@@ -169,6 +176,14 @@ function M.stepRunning(ctx, a, dtReal, dtSim)
       ctx.aitest.tick(dtSim, st.elapsed, tel.s, tel.speed, tel.vLat, tel.roadDist, tel.diag, {
         lat = tel.lat, lon = tel.lon, z = tel.z, dmg = tel.dmg, driver = tel.driver, trace = tel.trace,
       })
+      if not st.watchMode then
+        local rs = ctx.rival.status()
+        if rs.finishTime ~= nil or rs.state == 'lost' then
+          ctx.aitest.finish(rs.finishTime and 'finished' or 'lost', rs.finishTime or st.elapsed, rs.splits, tel.s, tel.total)
+          ctx.rival.setTelemetry(false)
+          st.loggingRival = false
+        end
+      end
     end
   end
   if st.previous then
@@ -214,13 +229,20 @@ function M.stepRunning(ctx, a, dtReal, dtSim)
           ctx.aitest.finish('finished', splitTime, st.splits, tel.s, tel.total)
           ctx.rival.setTelemetry(false)
           ctx.packMod.despawnRivals(ctx)
-          st.watchMode, st.lastWatchCrashes = false, 0
+          st.watchMode, st.loggingRival, st.lastWatchCrashes = false, false, 0
           local saved = not ctx.aitest.summary().warning
           st.message = saved and string.format('AI finished in %.2f s (saved to telemetry).', splitTime)
             or string.format('AI finished in %.2f s.', splitTime)
           return
         end
         if st.raceMode then
+          if st.loggingRival then
+            local tel = ctx.rival.telemetry()
+            local rs = ctx.rival.status()
+            ctx.aitest.finish('player_finished', st.elapsed, rs.splits, tel.s, tel.total)
+            ctx.rival.setTelemetry(false)
+            st.loggingRival, st.lastWatchCrashes = false, 0
+          end
           st.raceResult = ctx.packMod.formatRaceResult(ctx, splitTime)
           ctx.packMod.despawnRivals(ctx)
           st.raceMode = false

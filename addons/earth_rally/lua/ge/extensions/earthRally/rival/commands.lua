@@ -188,16 +188,16 @@ function M.packRacingLinePts(list)
   return table.concat(flat, ',')
 end
 
-function M.buildCustomDriverCommand(cfg, st, flat, skill, cap, launchCmd)
+function M.buildCustomDriverCommand(cfg, st, flat, skill, cap, launchCmd, tailK)
   return string.format(
     "if not earthRallyDriver and extensions and extensions.load then extensions.load('earthRallyDriver') end; "
       .. "if earthRallyDriver then "
       .. "earthRallyDriver.setParams({aggression=%.2f, speedCap=%.2f, avoidCars=%s, debugDraw='%s'}); "
       .. "earthRallyDriver.setTelemetry(%s); "
-      .. "earthRallyDriver.setPath({%s}); "
+      .. "earthRallyDriver.setPath({%s}, %.5f); "
       .. "earthRallyDriver.setActive(true)%s end",
     skill, cap or cfg.UNLIMITED_SPEED, st.avoidCars and 'true' or 'false', st.debugDraw,
-    st.ext.telemetryActive and 'true' or 'false', table.concat(flat, ','), launchCmd)
+    st.ext.telemetryActive and 'true' or 'false', table.concat(flat, ','), tailK or 0, launchCmd)
 end
 
 function M.buildRacingLineCommand(st, rlDoRestart, appStr, fullStr, effAgg, targetSpeed, rbMode, paramsArg, dbgArg)
