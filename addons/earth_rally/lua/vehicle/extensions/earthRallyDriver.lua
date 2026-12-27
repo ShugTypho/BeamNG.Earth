@@ -17,6 +17,7 @@ end
 local calibration = loadSub('calibration')
 local speedplan = loadSub('speedplan')
 local navigation = loadSub('navigation')
+local overtake = loadSub('overtake')
 
 local CFG = {
   G = 9.81,
@@ -87,6 +88,8 @@ local st = {
   },
   -- Nearby vehicle positions in game frame: { {x, y, z, vx, vy}, ... }
   obstacles = nil,
+  -- Multi-rival tactical overtaking state (RACELINE / TRAILING / OVERTAKING / MERGING + C2 quintic)
+  overtake = overtake.newState(),
 }
 
 local function clamp(x, lo, hi)
@@ -200,25 +203,30 @@ function M.updateGFX(dt)
   end
   local nx, ny = ty, -tx -- path rightward unit normal
 
-  -- Car's current rightward offset from the path, and path-Frenet obstacle avoidance.
-  local carLat = (pos.x - cx) * nx + (pos.y - cy) * ny
-  local avoidShift, avoidCap = navigation.checkObstacles(st, CFG, sAt, carLat, speed, rL, rR)
-
-  -- Cross-track error (positive when target path + shift is to the RIGHT of front axle).
-  local eY = -carLat + avoidShift
-
-  -- Heading error (positive when path tangent points to the RIGHT of car heading).
-  local psiE = math.atan2(tx * rx + ty * ry, tx * fx + ty * fy)
-
   -- Local curvature at front axle for yaw-rate feedback (no premature turn-in/exit kick),
   -- plus previewed curvature ahead for front-axle slip feedforward (compensates actuator/tire lag).
   local kHere, vHere = speedplan.sampleAtS(st.path, st.curIdx, sAt)
   local curvLead = clamp(speed * CFG.LOOK_CURV_T, 2.0, 16.0)
   local kRef, _ = speedplan.sampleAtS(st.path, st.curIdx, sAt + curvLead)
 
+  -- Car's current rightward offset from the path, and C2 tactical overtaking / obstacle avoidance.
+  local carLat = (pos.x - cx) * nx + (pos.y - cy) * ny
+  local avoidShift, avoidDp, avoidDpp, avoidDppLead, avoidCap =
+    overtake.update(st, CFG, navigation, speedplan, dt, sAt, carLat, speed, rL, rR, curvLead)
+
+  -- Cross-track error (positive when target path + smooth lateral shift is to the RIGHT of front axle).
+  local eY = -carLat + avoidShift
+
+  -- Heading error: keep raw road heading error `psiPath` separate from quintic lane-change angle
+  -- `atan(avoidDp)` so brisk highway overtakes never falsely trip hairpin/spin longitudinal guards.
+  local psiPath = math.atan2(tx * rx + ty * ry, tx * fx + ty * fy)
+  local psiE = psiPath + math.atan(avoidDp)
+
   -- Rightward yaw rate (BeamNG obj:getYawAngularVelocity() is already positive for RIGHT/CW turns).
   local yawRight = obj.getYawAngularVelocity and obj:getYawAngularVelocity() or 0.0
-  local yawPath = speed * kHere
+  local kHereEff = kHere + avoidDpp
+  local kRefEff = kRef + avoidDppLead
+  local yawPath = speed * kHereEff
 
   -- High-passed body slip angle: removes steady-state cornering attitude (e.g. gravel slip)
   -- so steady cornering has zero countersteer bias while snap-oversteer transients are still caught.
@@ -237,7 +245,7 @@ function M.updateGFX(dt)
   -- Do NOT add kinematic Ackermann atan(L*kRef) (that double-counts L*k); only feed forward front-axle
   -- tire slip compliance alpha_f = (m*l_r / (L*C_f)) * v^2 * kRef, scaled by 1/mu for loose surfaces.
   local muScale = clamp(CFG.MU_SLIP_REF / math.max(st.lastMu, 0.45), 0.75, 2.4)
-  local alphaFrontFF = clamp(st.kFrontBase * muScale * speed * speed * kRef, -0.35, 0.35)
+  local alphaFrontFF = clamp(st.kFrontBase * muScale * speed * speed * kRefEff, -0.35, 0.35)
 
   -- Augmented high-speed racing Stanley control law (radians, positive = steer RIGHT).
   local delta = psiE
@@ -256,11 +264,15 @@ function M.updateGFX(dt)
   -- Longitudinal speed tracking with planned-deceleration feedforward + braking lookahead.
   local spdLead = math.max(4.0, speed * CFG.LOOK_SPEED_T)
   local _, vTarget = speedplan.sampleAtS(st.path, st.curIdx, sAt + spdLead)
-  local absPsi = math.abs(psiE)
+  local absPsi = math.abs(psiPath)
   -- On ultra-tight hairpins (|k| > 0.08 or |psiE| > 14 deg), do not let the 4 m exit lookahead
   -- accelerate above the current station's corner limit before the car finishes rotating.
   if (absPsi > 0.25 or math.abs(kHere) > 0.08) and vHere < vTarget then
     vTarget = vHere
+  end
+  -- Off-line grip discount (A2RL): trim cornering speed ~8% when driving >1.2 m off the clean racing line.
+  if math.abs(avoidShift) > 1.2 and math.abs(kHere) > 0.008 then
+    vTarget = vTarget * 0.92
   end
   if avoidCap and avoidCap < vTarget then vTarget = avoidCap end
   if st.params.speedCap and st.params.speedCap < vTarget then vTarget = st.params.speedCap end
@@ -331,6 +343,7 @@ function M.setPath(flat)
   st.needFullSearch = true
   st.pathAge = 0.0
   st.muPollTimer = 0.0
+  overtake.onPathReset(st)
   speedplan.rebuildSpeeds(st, CFG, calibration)
 end
 
@@ -388,6 +401,7 @@ function M.setActive(on)
     st.muLogged = false
     st.muSmooth = nil
     st.muPollTimer = 0.0
+    overtake.reset(st)
   else
     driveCar(0, 0, 0, 0)
     if st.savedGearboxMode ~= nil and controller and controller.mainController and controller.mainController.setGearboxMode then
@@ -400,6 +414,7 @@ function M.setActive(on)
     st.betaEma = 0.0
     st.telemetryEnabled = false
     st.telemetryTimer = 0.0
+    overtake.reset(st)
   end
 end
 
@@ -454,6 +469,7 @@ function M.onExtensionLoaded()
   st.muSmooth = nil
   st.muPollTimer = 0.0
   st.wheelBaseMeasured = false
+  overtake.reset(st)
 end
 
 function M.onExtensionUnloaded()
@@ -468,6 +484,7 @@ function M.onReset()
   st.curIdx = 1
   st.needFullSearch = true
   st.wheelBaseMeasured = false
+  overtake.reset(st)
   if st.active and controller and controller.mainController and controller.mainController.setGearboxMode then
     controller.mainController.setGearboxMode('arcade')
   end

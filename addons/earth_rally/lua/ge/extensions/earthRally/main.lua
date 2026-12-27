@@ -206,7 +206,7 @@ end
 
 function M.start() return sessionMod.begin(ctx, st.rivalCount > 0, false) end
 function M.race() return sessionMod.begin(ctx, true, false) end
-function M.watch() return sessionMod.begin(ctx, false, true) end
+function M.watch() return sessionMod.begin(ctx, st.rivalCount > 0, true) end
 function M.cancel() return cancel('Stage cancelled.') end
 
 function M.status()

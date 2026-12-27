@@ -37,8 +37,29 @@ function M.spawnPack(ctx, a, v, stage, track, p, withWatch)
   end
   if withWatch then
     local readyOk, why = ctx.rival.attach(a, v, stage, track)
-    if readyOk then st.rivals = { ctx.rival } end
-    return readyOk, why
+    if not readyOk then return false, why end
+    st.rivals = { ctx.rival }
+    if st.rivalCount <= 0 then return true end
+    -- Also spawn `st.rivalCount` owned AI rivals alongside the watched car for AI-vs-AI testing.
+    local picked = ctx.roster.pick(v, st.rivalCount, st.opponentMode)
+    st.raceClass, st.racePlayerPI = picked.playerClass, picked.playerPI
+    local n = #picked.specs
+    for i = 1, n do
+      local inst = ctx.rivalLib.new()
+      inst.copySettingsFrom(ctx.rival)
+      local spec = picked.specs[i]
+      spec.slot = i
+      spec.packSize = n
+      spec.aggressionOffset = M.aggOffset(i, n)
+      spec.driveOffset = i * (ctx.rivalLib.DRIVE_INTERVAL_S / (n + 1))
+      local okS, whyS = inst.spawn(a, v, stage, track, p, spec)
+      if not okS then
+        M.despawnRivals(ctx)
+        return false, whyS
+      end
+      st.rivals[#st.rivals + 1] = inst
+    end
+    return true
   end
   local count = st.rivalCount > 0 and st.rivalCount or 1
   local picked = ctx.roster.pick(v, count, st.opponentMode)
@@ -71,7 +92,7 @@ function M.collectNearby(ctx, p)
   end
   for _, r in ipairs(st.rivals) do
     local rs = r.status()
-    if (rs.state == 'racing' or rs.state == 'finished') and rs.geo then
+    if rs.id ~= st.runVehicle and (rs.state == 'racing' or rs.state == 'finished') and rs.geo then
       nearby[#nearby + 1] = { id = rs.id, lat = rs.geo.lat, lon = rs.geo.lon }
     end
   end
@@ -91,18 +112,20 @@ function M.buildStandings(ctx, playerTime)
     pi = st.racePlayerPI and math.floor(st.racePlayerPI + 0.5) or nil,
   }
   for i, r in ipairs(st.rivals) do
-    local rs = r.status()
-    local isLost = rs.state == 'lost'
-    listOut[#listOut + 1] = {
-      name = rs.label or ('Rival #' .. i),
-      isPlayer = false,
-      finished = rs.finishTime ~= nil,
-      lost = isLost,
-      finishTime = rs.finishTime,
-      gap = isLost and nil or rs.gap,
-      className = rs.className,
-      pi = rs.pi and math.floor(rs.pi + 0.5) or nil,
-    }
+    if not (st.watchMode and r == ctx.rival) then
+      local rs = r.status()
+      local isLost = rs.state == 'lost'
+      listOut[#listOut + 1] = {
+        name = rs.label or ('Rival #' .. i),
+        isPlayer = false,
+        finished = rs.finishTime ~= nil,
+        lost = isLost,
+        finishTime = rs.finishTime,
+        gap = isLost and nil or rs.gap,
+        className = rs.className,
+        pi = rs.pi and math.floor(rs.pi + 0.5) or nil,
+      }
+    end
   end
   table.sort(listOut, function(a, b)
     if a.finished ~= b.finished then return a.finished end

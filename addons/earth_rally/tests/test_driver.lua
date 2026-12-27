@@ -666,6 +666,76 @@ do
   _G.obj.getVelocity = origGetVel
 end
 
+-- 21. Smooth high-speed highway overtake (50 m/s closing on 35 m/s rival):
+--     passes cleanly with zero collision, stays inside road, and merges smoothly back without wobble.
+do
+  local hwy = {}
+  for s = 0, 500, 5 do
+    hwy[#hwy + 1] = 0; hwy[#hwy + 1] = s; hwy[#hwy + 1] = 0
+    hwy[#hwy + 1] = 0; hwy[#hwy + 1] = 3.5; hwy[#hwy + 1] = 3.5
+  end
+  driver.setActive(false)
+  driver.setActive(true)
+  driver.setParams({ aggression = 1.0, speedCap = 55, avoidCars = true })
+  car = { x = 0, y = 0, heading = 0, v = 50, yawRate = 0, mu = 1.5, L = 2.6, maxSteer = 0.56 }
+  driver.setPath(hwy)
+  local rivalY = 65.0
+  local collided, passedRival, maxAbsX, maxSteerJump = false, false, 0.0, 0.0
+  local prevStr = 0.0
+  for step = 1, 450 do
+    rivalY = rivalY + 35.0 * 0.02
+    _G.mapmgr.objects = { [2] = { pos = makeVec3(0.0, rivalY, 0), vel = makeVec3(0, 35.0, 0) } }
+    if step % 20 == 0 then driver.heartbeat() end
+    driver.updateGFX(0.02)
+    local dStr = math.abs(lastCmd.steering - prevStr)
+    if dStr > maxSteerJump then maxSteerJump = dStr end
+    prevStr = lastCmd.steering
+    stepCar(0.02)
+    if math.abs(car.x) > maxAbsX then maxAbsX = math.abs(car.x) end
+    if math.abs(car.y - rivalY) < 3.5 and math.abs(car.x) < 1.9 then collided = true; break end
+    if car.y > rivalY + 25.0 then passedRival = true; break end
+  end
+  _G.mapmgr.objects = {}
+  check(not collided and passedRival, string.format('highway overtake passes 35 m/s rival cleanly (collided=%s passed=%s)', tostring(collided), tostring(passedRival)))
+  check(maxAbsX < 3.2, string.format('highway overtake stays well inside 3.5 m road (max|x|=%.2f m)', maxAbsX))
+  check(maxSteerJump < 0.18, string.format('quintic highway overtake has smooth steering without step spikes (max dStr=%.3f)', maxSteerJump))
+
+  -- 22. Hysteresis side lock: once committed to a passing side (both sides open), minor rival weave does not flip sides.
+  local hwyWide = {}
+  for s = 0, 500, 5 do
+    hwyWide[#hwyWide + 1] = 0; hwyWide[#hwyWide + 1] = s; hwyWide[#hwyWide + 1] = 0
+    hwyWide[#hwyWide + 1] = 0; hwyWide[#hwyWide + 1] = 4.2; hwyWide[#hwyWide + 1] = 4.2
+  end
+  driver.setActive(false)
+  driver.setActive(true)
+  driver.setParams({ aggression = 1.0, speedCap = 55, avoidCars = true })
+  car = { x = 0.1, y = 0, heading = 0, v = 40, yawRate = 0, mu = 1.5, L = 2.6, maxSteer = 0.56 }
+  driver.setPath(hwyWide)
+  _G.mapmgr.objects = { [2] = { pos = makeVec3(-0.1, 45.0, 0), vel = makeVec3(0, 28.0, 0) } }
+  for _ = 1, 10 do driver.updateGFX(0.02); stepCar(0.02) end
+  local steerCommitted = lastCmd.steering
+  -- Rival weaves slightly right of car (+0.3 m) within lock window while right side still has >= 2.2 m room
+  _G.mapmgr.objects = { [2] = { pos = makeVec3(car.x + 0.3, car.y + 40.0, 0), vel = makeVec3(0, 28.0, 0) } }
+  driver.updateGFX(0.02)
+  local steerAfterWeave = lastCmd.steering
+  check(steerCommitted > 0.01 and steerAfterWeave > 0.0,
+    string.format('side hysteresis lock prevents flip-flop on minor rival weave (%.3f -> %.3f)', steerCommitted, steerAfterWeave))
+
+  -- 23. Mid-overtake setPath() re-anchoring: resetting path s->0 mid-lane-change does not snap steering backward.
+  local hwyShifted = {}
+  for s = 0, 400, 5 do
+    hwyShifted[#hwyShifted + 1] = 0; hwyShifted[#hwyShifted + 1] = car.y + s; hwyShifted[#hwyShifted + 1] = 0
+    hwyShifted[#hwyShifted + 1] = 0; hwyShifted[#hwyShifted + 1] = 4.2; hwyShifted[#hwyShifted + 1] = 4.2
+  end
+  local steerBeforeReplan = lastCmd.steering
+  driver.setPath(hwyShifted)
+  driver.updateGFX(0.02)
+  local steerAfterReplan = lastCmd.steering
+  check(math.abs(steerAfterReplan - steerBeforeReplan) < 0.08,
+    string.format('mid-overtake setPath re-anchors quintic smoothly (%.3f -> %.3f)', steerBeforeReplan, steerAfterReplan))
+  _G.mapmgr.objects = {}
+end
+
 driver.setActive(false)
 print(string.format('earth rally driver: %d passed, %d failed', passed, failed))
 os.exit(failed == 0 and 0 or 1)

@@ -154,7 +154,7 @@ end
 -- Sample interpolated curvature and target speed at arc-length `targetS` along `path`.
 function M.sampleAtS(path, startIdx, targetS)
   local n = #path
-  local i = clamp(startIdx, 1, n - 1)
+  local i = clamp(startIdx or 1, 1, n - 1)
   while i < n - 1 and path[i + 1].s < targetS do i = i + 1 end
   while i > 1 and path[i].s > targetS do i = i - 1 end
   local a, b = path[i], path[i + 1]
@@ -163,6 +163,22 @@ function M.sampleAtS(path, startIdx, targetS)
   local k = a.k + t * (b.k - a.k)
   local v = a.v + t * (b.v - a.v)
   return k, v
+end
+
+-- Sample interpolated curvature, target speed, and left/right corridor half-widths at `targetS`.
+function M.sampleAllAtS(path, startIdx, targetS)
+  local n = #path
+  local i = clamp(startIdx or 1, 1, n - 1)
+  while i < n - 1 and path[i + 1].s < targetS do i = i + 1 end
+  while i > 1 and path[i].s > targetS do i = i - 1 end
+  local a, b = path[i], path[i + 1]
+  local span = b.s - a.s
+  local t = span > 1e-4 and clamp((targetS - a.s) / span, 0, 1) or 0
+  local k = a.k + t * (b.k - a.k)
+  local v = a.v + t * (b.v - a.v)
+  local rL = a.rL + t * (b.rL - a.rL)
+  local rR = a.rR + t * (b.rR - a.rR)
+  return k, v, rL, rR, i
 end
 
 return M
