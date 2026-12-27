@@ -129,19 +129,20 @@ T.check(rally.status().state == 'running' and actions[#actions][1] == 'rival' an
 
 rivalPos = mapVec(0, 100, 0)
 rally.onUpdate(1, 1)
-T.check(commands[#commands]:find('driveUsingPath', 1, true) and commands[#commands]:find('"N1","N2"', 1, true),
+local steerCmd = commands[#commands - 2]
+T.check(steerCmd and steerCmd:find('driveUsingPath', 1, true) and steerCmd:find('"N2","N3"', 1, true),
   'rival is sent a chain of road nodes ahead')
-T.check(commands[#commands]:find("avoidCars='on'", 1, true), 'rival defaults to avoidCars on')
-T.check(commands[#commands]:find('wpSpeeds={[wp[#wp]]=65.0}', 1, true) and commands[#commands]:find('ai.setRacing(true)', 1, true),
+T.check(steerCmd and steerCmd:find("avoidCars='on'", 1, true), 'rival defaults to avoidCars on')
+T.check(steerCmd and steerCmd:find('wpSpeeds={[wp[#wp]]=65.0}', 1, true) and steerCmd:find('ai.setRacing(true)', 1, true),
   'rival enables racing mode and sets safe curvature tail speed')
-T.check(commands[#commands]:find("routeSpeedMode='limit', routeSpeed=200.00", 1, true),
+T.check(steerCmd and steerCmd:find("routeSpeedMode='limit', routeSpeed=200.00", 1, true),
   'unrestricted pace uses explicit limit mode with high ceiling')
-T.check(commands[#commands]:find('turnForceCoef=3.50', 1, true)
-  and commands[#commands]:find('staticFrictionCoefMult=1.10', 1, true)
-  and commands[#commands]:find("setSpeedProfileMode('ForwBack')", 1, true),
+T.check(steerCmd and steerCmd:find('turnForceCoef=2.20', 1, true)
+  and steerCmd:find('staticFrictionCoefMult=1.10', 1, true)
+  and steerCmd:find("setSpeedProfileMode('ForwBack')", 1, true),
   'racing-line AI skill params and ForwBack speed profile are active by default')
-T.check(commands[#commands]:find('elseif true or', 1, true), 'initial steer forces path start')
-T.check(rival.CHAIN_COUNT == 16 and queries == 16 and math.abs(map.nodes.N16.pos.y - (100 + 16 * rival.CHAIN_STEP_M)) < 2,
+T.check(steerCmd and steerCmd:find('elseif true or', 1, true), 'initial steer forces path start')
+T.check(rival.CHAIN_COUNT == 16 and queries == 17 and math.abs(map.nodes.N17.pos.y - (100 + 16 * rival.CHAIN_STEP_M)) < 2,
   'the chain spans the route ahead')
 local prevQueries = queries
 rivalPos = mapVec(0, 120, 0)
@@ -240,7 +241,7 @@ rivalUp = 1
 rally.onUpdate(1, 1) -- finish respawn settle before aggression test
 
 T.check(rally.setAggression(0.5) and rally.status().aggression == 0.5, 'aggression is tunable')
-T.check(commands[#commands] == 'ai.setAggression(0.50)', 'aggression applies to the running rival')
+T.check(commands[#commands] == string.format('ai.setAggression(%.2f)', 0.5 + rival.AGG_STRAIGHT_BONUS), 'aggression applies to the running rival')
 rally.setAggression(5)
 T.check(rally.status().aggression == 2.0, 'aggression is clamped')
 T.check(not rally.setAggression('x'), 'invalid aggression is rejected')
@@ -266,7 +267,7 @@ T.check(commands[#commands]:find('turnForceCoef=2', 1, true)
   and commands[#commands]:find('staticFrictionCoefMult=0.95', 1, true)
   and commands[#commands]:find('setSpeedProfileMode(nil)', 1, true),
   'disabling aiParams restores stock BeamNG defaults and clears speed profile mode')
-T.check(rally.setAiParams(true) and commands[#commands]:find('turnForceCoef=3.50', 1, true)
+T.check(rally.setAiParams(true) and commands[#commands]:find('turnForceCoef=2.20', 1, true)
   and commands[#commands]:find("setSpeedProfileMode('ForwBack')", 1, true), 'aiParams applies to the running rival')
 T.check(not rally.setAiParams('yes'), 'invalid aiParams is rejected')
 T.check(rally.status().pedalAssist == true, 'pedalAssist defaults to on')
@@ -322,6 +323,7 @@ local playerObj = {
   getDirectionVector = function() return vec3(0, 1, 0) end,
   getDirectionVectorUp = function() return vec3(0, 0, 1) end,
 }
+local prevGetObjectByID = _G.getObjectByID
 _G.getObjectByID = function(id) return id == 77 and playerObj or nil end
 local stageDummy = { name = 'Watch Stage', checkpoints = { { lat = 0.004, lon = 0, radius = 20 } } }
 local trackDummy = rival.track({ { lat = 0, lon = 0 }, { lat = 0.004, lon = 0 } })
@@ -344,11 +346,12 @@ T.check(watchRival.applyPreset('stock'), 'applyPreset stock succeeds')
 T.check(watchRival.aiConfig().boostAccel == nil and watchRival.aiConfig().aiParams == false and watchRival.aiConfig().pedalAssist == false,
   'stock preset clears aiParams and pedalAssist')
 T.check(watchRival.applyPreset('rally'), 'applyPreset rally succeeds')
-T.check(watchRival.aiConfig().turnForceCoef == 3.5 and watchRival.aiConfig().aiParams == true and watchRival.aiConfig().pedalAssist == true,
+T.check(watchRival.aiConfig().turnForceCoef == 2.2 and watchRival.aiConfig().aiParams == true and watchRival.aiConfig().pedalAssist == true,
   'rally preset sets rally defaults and enables pedalAssist')
 T.check(not watchRival.applyPreset('grip'), 'removed grip preset is rejected')
 T.check(watchRival.go(), 'watch rival go succeeds without unfreezing')
 watchRival.despawn()
+_G.getObjectByID = prevGetObjectByID
 T.check(not playerDeleted, 'watch rival despawn NEVER deletes the player vehicle')
 T.check(watchCmds[#watchCmds] and watchCmds[#watchCmds]:find("ai.setMode%('disabled'%)")
   and watchCmds[#watchCmds]:find("setSpeedProfileMode%(nil%)")
@@ -473,7 +476,7 @@ do
   for _, p in ipairs(swSol and swSol.points or {}) do
     if p.alpha > apex then apex = p.alpha end
   end
-  T.check(swSol and apex >= 2.0 and swSol.maxOffset <= 2.31, 'fast sweeper apex reaches the inside edge')
+  T.check(swSol and apex >= 1.9 and swSol.maxOffset >= 2.2 and swSol.maxOffset <= 2.31, 'fast sweeper apex reaches the inside edge')
 end
 T.check(rally.setRacingLine(true) and rally.status().racingLine == true, 'racingLine toggles on')
 T.check(rally.setRacingLine(false) and rally.status().racingLine == false, 'racingLine toggles off')

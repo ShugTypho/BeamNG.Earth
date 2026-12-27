@@ -6,7 +6,7 @@ Complete technical documentation of the BeamNG.Earth Rally Custom AI stack, from
 
 | # | Document | Contents |
 |---|---|---|
-| **01** | [Pathfinding & Streaming](01_pathfinding_and_streaming.md) | OSM/Overture → `server/navgraph.py` → `navgraph.lua` streaming & coordinate rebasing; `rival.lua` GPS track projection, 3-tier road-chain builder (`pathGraph` Dijkstra, `walkGraph`, route sampling), route-integrity guards, finish extension, and rebase/respawn lifecycles |
+| **01** | [Pathfinding & Streaming](01_pathfinding_and_streaming.md) | OSM/Overture → `server/navgraph.py` → `navgraph.lua` streaming & coordinate rebasing; `rival.lua` + `rival/*.lua` GPS track projection (`rival/track.lua`), 3-tier road-chain builder (`rival/pathfinder.lua`), replan/steering (`rival/steering.lua`), GE→Vehicle commands (`rival/commands.lua`), and rebase/respawn lifecycles (`rival/recovery.lua`) |
 | **02** | [Online Racing-Line Optimizer](02_raceline_optimizer.md) | `raceline.lua`: chord-length $C^2$ cubic spline resampling, `pinStart` $C^1$ boundary conditions, asymmetric corridor bounds, linearized Frenet minimum-curvature + shortest-path pentadiagonal QP (banded Cholesky + active-set + PGS polish), 4-candidate QSS minimum-time selector, and output Menger curvature & `rL`/`rR` clearances |
 | **03** | [Vehicle Controller & Pedal Assist](03_vehicle_controller_and_assist.md) | `earthRallyDriver.lua` & `earthRallyAssist.lua`: verified BeamNG sign conventions (`ai.lua`, `esc.lua`, `input.lua`), switchback-safe path projection, vehicle-side friction-circle speed planner (`BASE_GRIP = 0.70`, `skill ∈ [0.60, 1.00]`), 6-term augmented Stanley steering law, longitudinal brake feedforward + safety guards, path-Frenet obstacle avoidance, and per-axle ABS/TC/slip-catch |
 | **04** | [Interfaces, Telemetry & Assumptions](04_interfaces_telemetry_and_assumptions.md) | Complete BeamNG GE/Vehicle read & write API tables, GE↔Vehicle bridge serialization, UI & difficulty mapping (`customSkill` vs Stock AI), zero-overhead 2 Hz Watch AI telemetry & per-replan trace schemas (`aitest.lua`, `analyze_runs.py`), and the master table of modeling assumptions & known limitations |
@@ -24,7 +24,7 @@ flowchart LR
   subgraph GE["Game Engine (GE Lua)"]
     NGLUA["beamngEarth/navgraph.lua<br/>map.nodes + rebasing"]
     MAIN["earthRally/main.lua<br/>race loop, rebase hooks, Watch AI"]
-    RIVAL["earthRally/rival.lua<br/>3-tier pathfinder, replan, obstacles"]
+    RIVAL["earthRally/rival.lua + rival/*.lua<br/>facade, track, pathfinder, steering, commands, config, recovery"]
     RL["earthRally/raceline.lua<br/>C2 spline + pentadiagonal QP + QSS"]
     AIT["earthRally/aitest.lua<br/>2 Hz JSON + replansTrace"]
   end

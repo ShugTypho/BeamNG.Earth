@@ -6,7 +6,13 @@ All constants, formulas, thresholds, and line references are verified directly a
 
 - `server/navgraph.py`
 - `mod/beamng_earth/lua/ge/extensions/beamngEarth/navgraph.lua`
-- `addons/earth_rally/lua/ge/extensions/earthRally/rival.lua`
+- `addons/earth_rally/lua/ge/extensions/earthRally/rival.lua` (public facade, constants, instance lifecycle)
+- `addons/earth_rally/lua/ge/extensions/earthRally/rival/track.lua` (GPS track projection, curvature, pacing, side-state)
+- `addons/earth_rally/lua/ge/extensions/earthRally/rival/pathfinder.lua` (terrain probes, `buildLinks`, 3-tier chain builder, prefix trimming)
+- `addons/earth_rally/lua/ge/extensions/earthRally/rival/steering.lua` (replan trigger, Custom AI & Stock racing-line solve, `steer()`)
+- `addons/earth_rally/lua/ge/extensions/earthRally/rival/commands.lua` (GE↔Vehicle bridge & Lua command builders)
+- `addons/earth_rally/lua/ge/extensions/earthRally/rival/config.lua` (live tuning setters, presets, telemetry, status)
+- `addons/earth_rally/lua/ge/extensions/earthRally/rival/recovery.lua` (hold, respawn, stuck/flip, rebase/graph/map handlers)
 - `addons/earth_rally/lua/ge/extensions/earthRally/main.lua`
 - `addons/earth_rally/lua/vehicle/extensions/earthRallyDriver.lua`
 
@@ -98,7 +104,7 @@ On the BeamNG Game Engine (GE) side, `mod/beamng_earth/lua/ge/extensions/beamngE
 
 ---
 
-## 2. Track & Progress Representation in `rival.lua`
+## 2. Track & Progress Representation (`rival.lua` / `rival/track.lua`)
 
 The rival does not navigate by raw BeamNG waypoints alone; it anchors all progress, pacing, corridor filtering, and fallback sampling to the GPS route polyline from `a.gpsRoute()`.
 
@@ -135,7 +141,7 @@ It returns `(bestS, bestI, bestD)`, where `bestD` is `roadDist` — the lateral 
 
 ---
 
-## 3. 3-Tier Road-Chain Builder (`rival.lua`)
+## 3. 3-Tier Road-Chain Builder (`rival/pathfinder.lua`)
 
 Whenever `steer()` needs a new road chain, it executes a 3-tier fallback cascade (`rival.lua:759-829`) to convert the GPS route ahead into a validated sequence of BeamNG `map.nodes` IDs (`rawIds` / `chain`), an un-trimmed `fullIds` list for `raceline.lua`, and the covered track distance `endS`.
 
