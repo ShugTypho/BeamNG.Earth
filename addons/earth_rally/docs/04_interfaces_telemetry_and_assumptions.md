@@ -8,7 +8,7 @@ All API calls, field names, defaults, and line numbers are verified directly aga
 - `addons/earth_rally/lua/ge/extensions/earthRally/aitest.lua`
 - `addons/earth_rally/lua/ge/extensions/earthRally/raceline.lua`
 - `addons/earth_rally/lua/ge/extensions/earthRally/roster.lua`
-- `addons/earth_rally/lua/vehicle/extensions/earthRallyDriver.lua`
+- `addons/earth_rally/lua/vehicle/extensions/earthRallyDriver.lua` and `addons/earth_rally/lua/vehicle/extensions/earthRallyDriver/{calibration,speedplan,navigation}.lua`
 - `addons/earth_rally/lua/vehicle/extensions/earthRallyAssist.lua`
 - `addons/earth_rally/ui/modules/apps/EarthRally/app.js`
 - `addons/earth_rally/tests/analyze_runs.py`

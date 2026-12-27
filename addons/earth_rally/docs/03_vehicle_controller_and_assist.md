@@ -1,6 +1,6 @@
 # Vehicle Controller & Pedal Assist Reference
 
-This document is the complete technical reference for the vehicle-side Custom AI racing controller (`earthRallyDriver.lua`) and the composable per-axle pedal assist (`earthRallyAssist.lua`) in **BeamNG.Earth Rally**.
+This document is the complete technical reference for the vehicle-side Custom AI racing controller (`earthRallyDriver.lua` and its internal submodules `earthRallyDriver/calibration.lua`, `earthRallyDriver/speedplan.lua`, and `earthRallyDriver/navigation.lua`) and the composable per-axle pedal assist (`earthRallyAssist.lua`) in **BeamNG.Earth Rally**.
 
 Every sign convention, constant, control equation, and filter behavior below is verified directly against the extension source files and BeamNG.drive's stock vehicle Lua implementation (`ai.lua`, `esc.lua`, `input.lua`).
 
@@ -19,12 +19,12 @@ flowchart LR
     HB["heartbeat()"]
   end
 
-  subgraph Driver["earthRallyDriver.lua (Vehicle Lua)"]
-    Planner["rebuildSpeeds()\nFriction-Circle Forward-Backward\nusing obj:getStaticFrictionCoef()"]
-    Proj["projectToPath()\nFront Axle + Switchback Penalty"]
-    Avoid["checkObstacles()\nPath-Frenet via mapmgr.objects"]
-    Lat["Augmented Stanley Steering\n5-Term Control Law + Rate Limit"]
-    Lon["Longitudinal Controller\nBrake FF + P-Control + Guards"]
+  subgraph Driver["earthRallyDriver.lua + earthRallyDriver/*.lua (Vehicle Lua)"]
+    Planner["speedplan.lua: rebuildSpeeds()\nFriction-Circle Forward-Backward\nusing calibration.lua live mu"]
+    Proj["navigation.lua: projectToPath()\nFront Axle + Switchback Penalty"]
+    Avoid["navigation.lua: checkObstacles()\nPath-Frenet via mapmgr.objects"]
+    Lat["earthRallyDriver.lua: Stanley\n5-Term Control Law + Rate Limit"]
+    Lon["earthRallyDriver.lua: Longitudinal\nBrake FF + P-Control + Guards"]
   end
 
   subgraph Assist["earthRallyAssist.lua (input.event Hook)"]
@@ -98,7 +98,7 @@ BeamNG.drive uses a right-handed 3D world frame with $+z$ pointing vertically up
 
 ## 2. Path Projection & Sampling (`projectPoint`, `projectToPath`, `sampleAtS`)
 
-Reference implementation: `earthRallyDriver.lua:77-99` (`measureWheelBase`), `162-173` (`sampleAtS`), `177-240` (`projectPoint`, `projectToPath`), and `336` (front-axle position).
+Reference implementation: `earthRallyDriver/calibration.lua` (`measureVehicleGeometry`), `earthRallyDriver/speedplan.lua` (`sampleAtS`), `earthRallyDriver/navigation.lua` (`projectPoint`, `projectToPath`), and `earthRallyDriver.lua` (front-axle position).
 
 ### Front-Axle Reference Point & Wheelbase Measurement
 
@@ -139,7 +139,7 @@ $$\text{dot}_i = \hat{\mathbf{t}}_i \cdot \hat{\mathbf{f}}, \qquad \text{score}_
 
 ## 3. Vehicle-Side Forward–Backward Friction-Circle Speed Planner (`rebuildSpeeds`)
 
-Reference implementation: `earthRallyDriver.lua:11-15, 37-40, 232-375, 587-595`. Called automatically whenever a new path arrives (`setPath`), when `aggression` ($\Delta \ge 0.01$) or `speedCap` ($\Delta \ge 0.5$) changes (`setParams`), or when smoothed live surface friction shifts by $\ge 10\%$ (`MU_POLL_INTERVAL_S = 0.25 s`).
+Reference implementation: `earthRallyDriver.lua` (`CFG`, `updateGFX` μ-poll), `earthRallyDriver/calibration.lua` (`readRawMu`, `updateMuSmooth`, `measureVehicleGeometry`), and `earthRallyDriver/speedplan.lua` (`rebuildSpeeds`). Called automatically whenever a new path arrives (`setPath`), when `aggression` ($\Delta \ge 0.01$) or `speedCap` ($\Delta \ge 0.5$) changes (`setParams`), or when smoothed live surface friction shifts by $\ge 10\%$ (`MU_POLL_INTERVAL_S = 0.25 s`).
 
 ### Live Tire Grip (`muSmooth`) & Calibrated Difficulty Law
 
@@ -190,7 +190,7 @@ Reference implementation: `earthRallyDriver.lua:11-15, 37-40, 232-375, 587-595`.
 
 ## 4. Augmented High-Speed Stanley Steering Controller (`updateGFX`)
 
-Reference implementation: `earthRallyDriver.lua:16-28, 619-676`.
+Reference implementation: `earthRallyDriver.lua` (`CFG`, `updateGFX`) and `earthRallyDriver/calibration.lua` (`updateOnlineCalibration`).
 
 ### Full 5-Term Control Law
 
@@ -245,7 +245,7 @@ Verified directly in BeamNG's stock `input.lua:591-656`:
 
 ## 5. Longitudinal Pedal Controller & Safety Guards
 
-Reference implementation: `earthRallyDriver.lua:25-27, 31, 323-364, 406-435, 513-516`.
+Reference implementation: `earthRallyDriver.lua` (`CFG`, `updateGFX`, `heartbeat`).
 
 ### Speed Preview & Planned-Deceleration Feedforward
 
@@ -292,7 +292,7 @@ Let $dv = v_{\text{target}} - v_{\text{fwd}}$. Branches are evaluated in strict 
 
 ## 6. Path-Frenet Obstacle Avoidance (`checkObstacles`)
 
-Reference implementation: `earthRallyDriver.lua:28-30, 32, 244-305, 325-328`.
+Reference implementation: `earthRallyDriver/navigation.lua` (`checkObstacles`) and `earthRallyDriver.lua` (`CFG`, `setObstacles`, `updateGFX`).
 
 ### Live Obstacle Sources & TTL
 

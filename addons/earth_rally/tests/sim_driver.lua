@@ -3,7 +3,7 @@
 -- Run: luajit addons/earth_rally/tests/sim_driver.lua
 local dir = arg[0]:match('^(.*)[/\\]') or '.'
 local root = dir .. '/..'
-package.path = root .. '/lua/ge/extensions/?.lua;' .. package.path
+package.path = root .. '/lua/ge/extensions/?.lua;' .. root .. '/lua/vehicle/extensions/?.lua;' .. package.path
 local raceline = require('earthRally/raceline')
 
 local car, cmd
