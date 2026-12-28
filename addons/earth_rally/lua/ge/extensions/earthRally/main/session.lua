@@ -51,14 +51,11 @@ function M.begin(ctx, withRival, withWatch)
   st.runBest = (not stage.adhoc) and ctx.scores.best(stage) or nil
   st.raceMode, st.watchMode, st.loggingRival, st.lastWatchCrashes, st.rivalWait = false, false, false, 0, 0
   ctx.packMod.despawnRivals(ctx)
+  local rt = a.gpsRoute and a.gpsRoute()
+  local routeTrack = adhocTrack or (rt and ctx.rivalLib.track(rt.points))
   if withRival or withWatch then
-    local track = adhocTrack
-    if not track then
-      local rt = a.gpsRoute and a.gpsRoute()
-      track = rt and ctx.rivalLib.track(rt.points)
-    end
     local readyOk
-    readyOk, why = ctx.packMod.spawnPack(ctx, a, v, stage, track, p, withWatch)
+    readyOk, why = ctx.packMod.spawnPack(ctx, a, v, stage, routeTrack, p, withWatch)
     if not readyOk then
       ctx.release()
       st.runVehicle = nil
@@ -66,6 +63,15 @@ function M.begin(ctx, withRival, withWatch)
     end
     st.raceMode = withRival and true or false
     st.watchMode = withWatch and true or false
+  end
+  if ctx.pacenotes then
+    st.paceTrack, st.paceHint = routeTrack, nil
+    if routeTrack then
+      local startS = ctx.rivalLib.progress(routeTrack, p) or 0
+      ctx.pacenotes.loadRoute(routeTrack, rt and rt.elev, startS, rt and rt.steps)
+    else
+      ctx.pacenotes.stop()
+    end
   end
   if gpsMode then st.adhocStage = stage end
   st.activeStage, st.alignPending = stage, false
@@ -116,6 +122,10 @@ function M.stepCountdown(ctx, a, v, dtReal, dtSim)
     end
   end
   st.countdown = math.max(0, st.countdown - dtSim)
+  if ctx.pacenotes then
+    ctx.pacenotes.onCountdown(st.countdown)
+    ctx.pacenotes.update(dtReal, nil, 0)
+  end
   if st.raceMode and st.countdown > 0 and st.countdown <= 1.0 then
     for _, r in ipairs(st.rivals) do r.revForLaunch() end
   end
@@ -124,11 +134,14 @@ function M.stepCountdown(ctx, a, v, dtReal, dtSim)
     if not p or p.camera then ctx.cancel('Stage cancelled: vehicle position unavailable.') return end
     local ok, why = ctx.release()
     if not ok then
+      if ctx.pacenotes then ctx.pacenotes.stop() end
+      st.paceTrack, st.paceHint = nil, nil
       ctx.packMod.despawnRivals(ctx)
       st.raceMode, st.watchMode, st.loggingRival, st.lastWatchCrashes = false, false, false, 0
       st.state, st.message = 'idle', why .. ' Press Cancel to retry.'
       return
     end
+    if ctx.pacenotes then ctx.pacenotes.onGo() end
     if st.raceMode or st.watchMode then
       for _, r in ipairs(st.rivals) do
         local okR, whyR = r.go()
@@ -161,6 +174,11 @@ function M.stepRunning(ctx, a, dtReal, dtSim)
   if not p or p.camera then ctx.cancel('Stage cancelled: vehicle position unavailable.') return end
   local beforeTime = st.elapsed
   st.elapsed = st.elapsed + dtSim
+  if ctx.pacenotes and st.paceTrack then
+    local ps, pi = ctx.rivalLib.progress(st.paceTrack, p, st.paceHint)
+    st.paceHint = pi
+    ctx.pacenotes.update(dtReal, ps, p.speed or 0)
+  end
   if st.raceMode or st.watchMode then
     local nearby = ctx.packMod.collectNearby(ctx, p)
     for _, r in ipairs(st.rivals) do
@@ -224,6 +242,11 @@ function M.stepRunning(ctx, a, dtReal, dtSim)
       st.nextCheckpoint = st.nextCheckpoint + 1
       if st.nextCheckpoint > #checkpoints then
         st.elapsed, st.state, st.message, st.previous = beforeTime + dtSim * hit, 'finished', 'Stage finished!', nil
+        if ctx.parTime and st.parTarget then
+          st.parMedal = ctx.parTime.medalForTime(st.parTarget, splitTime)
+        end
+        if ctx.pacenotes then ctx.pacenotes.finish() end
+        st.paceTrack, st.paceHint = nil, nil
         if st.watchMode then
           local tel = ctx.rival.telemetry()
           ctx.aitest.finish('finished', splitTime, st.splits, tel.s, tel.total)

@@ -640,4 +640,31 @@ function M.solve(rawIds, nodes, carPos, opts)
   return { points = out, totalLen = st[n].s, maxOffset = maxOff, stepM = h }
 end
 
+-- Resample any 3D centerline polyline (`pts[i] = { x, y, z, r?, junc?, drv? }`, cumulative arc length `cum`,
+-- total length `total`) onto uniform C2 natural-cubic-spline stations with signed Menger curvature `k`
+-- (positive = right turn, negative = left turn). Shared by pacenotes so road-geometry calls use the exact
+-- same spline and curvature math as the racing-line solver without running the QP lateral shift.
+function M.resampleCenterline(pts, cum, total, opts)
+  if not (pts and cum and #pts >= 2 and total and total >= 12) then return nil end
+  opts = opts or {}
+  local stepM = opts.stepM or M.STEP_M
+  local maxStations = opts.maxStations or math.max(M.MAX_STATIONS, math.floor(total / stepM + 0.5) + 1)
+  local st, h = resample(pts, cum, total, stepM, maxStations)
+  if not st then return nil end
+  local n = #st
+  for i = 1, n do st[i].k = 0 end
+  for i = 2, n - 1 do
+    local ax, ay = st[i].x - st[i - 1].x, st[i].y - st[i - 1].y
+    local bx, by = st[i + 1].x - st[i].x, st[i + 1].y - st[i].y
+    local cx, cy = st[i + 1].x - st[i - 1].x, st[i + 1].y - st[i - 1].y
+    local den = math.sqrt((ax * ax + ay * ay) * (bx * bx + by * by) * (cx * cx + cy * cy))
+    st[i].k = den > 1e-6 and (-2.0 * (ax * by - ay * bx) / den) or 0
+  end
+  if n >= 3 then
+    st[1].k = st[2].k
+    st[n].k = st[n - 1].k
+  end
+  return { points = st, totalLen = total, stepM = h }
+end
+
 return M

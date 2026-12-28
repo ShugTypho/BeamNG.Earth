@@ -10,6 +10,9 @@ local aitest = aitestLib.new()
 local routeMod = require('earthRally/main/route')
 local packMod = require('earthRally/main/pack')
 local sessionMod = require('earthRally/main/session')
+local pacenotesLib = require('earthRally/pacenotes/scheduler')
+local pacenotes = pacenotesLib.new()
+local parTime = require('earthRally/parTime')
 
 local CFG = {
   STAGE_FILE = '/art/earthRally/stages.json',
@@ -61,6 +64,10 @@ local st = {
   standings = nil,
   raceClass = nil,
   racePlayerPI = nil,
+  paceTrack = nil,
+  paceHint = nil,
+  parTarget = nil,
+  parMedal = nil,
 }
 
 local ctx
@@ -72,7 +79,7 @@ end
 
 local function resetResult()
   st.penalty, st.splits, st.runBest, st.splitDelta, st.splitIndex, st.blockedCheckpoint = 0, {}, nil, nil, nil, false
-  st.raceResult, st.rivalDelta, st.rivalNote, st.standings = nil, nil, nil, nil
+  st.raceResult, st.rivalDelta, st.rivalNote, st.standings, st.parMedal = nil, nil, nil, nil, nil
 end
 
 local function api()
@@ -110,6 +117,8 @@ local function cancel(reason)
     aitest.cancel()
   end
   if st.loggingRival then rival.setTelemetry(false) end
+  pacenotes.stop()
+  st.paceTrack, st.paceHint = nil, nil
   packMod.despawnRivals(ctx)
   st.raceMode, st.watchMode, st.loggingRival, st.lastWatchCrashes = false, false, false, 0
   local ok, why = release()
@@ -133,6 +142,8 @@ ctx = {
   aitest = aitest,
   routeMod = routeMod,
   packMod = packMod,
+  pacenotes = pacenotes,
+  parTime = parTime,
   api = api,
   vehicle = vehicle,
   release = release,
@@ -158,7 +169,7 @@ function M.reload()
   if not found then st.list, st.message = {}, why return false, why end
   st.list, st.selected, st.state, st.message = found, 1, 'idle', 'Select a stage and teleport to its start.'
   st.elapsed, st.nextCheckpoint, st.previous = 0, 1, nil
-  st.alignPending, st.adhocStage, st.adhocTeleported, st.activeStage = false, nil, false, nil
+  st.alignPending, st.adhocStage, st.adhocTeleported, st.activeStage, st.parTarget = false, nil, false, nil, nil
   resetResult()
   return true
 end
@@ -172,14 +183,14 @@ function M.select(index)
   if index == 0 then
     st.selected, st.state, st.message = 0, 'idle', 'Plot a route on the map, stop, then press Start.'
     st.elapsed, st.nextCheckpoint, st.previous = 0, 1, nil
-    st.alignPending, st.adhocStage, st.adhocTeleported, st.activeStage = false, nil, false, nil
+    st.alignPending, st.adhocStage, st.adhocTeleported, st.activeStage, st.parTarget = false, nil, false, nil, nil
     resetResult()
     return true
   end
   if not st.list[index] then return false, 'Invalid stage.' end
   st.selected, st.state, st.message = index, 'idle', 'Teleport to the start.'
   st.elapsed, st.nextCheckpoint, st.previous = 0, 1, nil
-  st.alignPending, st.adhocStage, st.adhocTeleported, st.activeStage = false, nil, false, nil
+  st.alignPending, st.adhocStage, st.adhocTeleported, st.activeStage, st.parTarget = false, nil, false, nil, nil
   resetResult()
   return true
 end
@@ -202,7 +213,7 @@ function M.teleport()
   if not ok then return false, why or 'Teleport refused.' end
   st.state, st.message = 'teleporting', 'Loading the stage start...'
   st.teleportTime, st.teleportDone, st.elapsed, st.nextCheckpoint, st.previous = 0, false, 0, 1, nil
-  st.alignPending, st.adhocTeleported = false, (st.selected == 0)
+  st.alignPending, st.adhocTeleported, st.parTarget = false, (st.selected == 0), nil
   resetResult()
   return true
 end
@@ -238,7 +249,8 @@ function M.status()
     rivalCount = st.rivalCount, opponentMode = st.opponentMode, raceClass = st.raceClass, racePlayerPI = st.racePlayerPI,
     aggression = rs.aggression, avoidCars = rs.avoidCars, racing = rs.racing, rubberBand = rs.rubberBand,
     aiParams = rs.aiParams, pedalAssist = rs.pedalAssist, customDriver = rs.customDriver, racingLine = rs.racingLine,
-    ai = rival.aiConfig(), aiTest = aitest.summary() }
+    ai = rival.aiConfig(), aiTest = aitest.summary(), pacenotes = pacenotes.status(),
+    parTarget = st.parTarget, parMedal = st.parMedal }
 end
 
 function M.setAggression(value) return packMod.applyToRivals(ctx, function(r) return r.setAggression(value) end) end
@@ -268,6 +280,48 @@ end
 
 function M.setLogRival(value)
   st.logRival = value and true or false
+  return true
+end
+
+function M.setPacenotesEnabled(value) return pacenotes.setEnabled(value) end
+function M.setPacenotesAudio(value) return pacenotes.setAudioEnabled(value) end
+function M.setPacenotesVisual(value) return pacenotes.setVisualEnabled(value) end
+function M.setPacenotesVoice(id) return pacenotes.setVoice(id) end
+function M.setPacenotesStyle(style) return pacenotes.setStyle(style) end
+function M.setPacenotesLeadTime(sec) return pacenotes.setLeadTime(sec) end
+
+-- On-demand centerline par-time estimate (Gold/Silver/Bronze) from api.gpsRoute() + current car PI.
+function M.estimatePar()
+  local a, why = api()
+  if not a then return false, why end
+  local rt = a.gpsRoute and a.gpsRoute()
+  if not (rt and type(rt.points) == 'table' and #rt.points >= 2) then
+    return false, 'No GPS route is ready to estimate.'
+  end
+  local track = rivalLib.track(rt.points)
+  if not track or track.total < 50 then
+    return false, 'Route is too short to estimate.'
+  end
+  local stage = (st.selected == 0) and st.adhocStage or st.list[st.selected]
+  local startS = 0
+  local p = a.pose and a.pose() or nil
+  if st.selected == 0 and not st.adhocTeleported and p and not p.camera then
+    local curS = rivalLib.progress(track, p) or 0
+    if track.total - curS >= 50 then startS = curS end
+  end
+  local veh = vehicle()
+  local perf = veh and roster.playerPerformance(veh) or nil
+  local est, err = parTime.estimate(track, rt.elev, {
+    startS = startS,
+    entrySpeed = 0,
+    className = perf and perf.className or nil,
+    pi = perf and perf.pi or nil,
+    checkpoints = stage and stage.checkpoints or nil,
+  })
+  if not est then return false, err or 'Could not estimate par time.' end
+  est.routeVersion = rt.version
+  est.carLabel = perf and perf.label or nil
+  st.parTarget = est
   return true
 end
 
@@ -375,7 +429,7 @@ function M.onUpdate(dtReal, dtSim)
 end
 
 function M.onClientEndMission()
-  st.adhocStage, st.activeStage = nil, nil
+  st.adhocStage, st.activeStage, st.parTarget = nil, nil, nil
   cancel('Stage ended.')
 end
 
@@ -387,6 +441,8 @@ end
 
 function M.onExtensionUnloaded()
   aitest.cancel()
+  pacenotes.stop()
+  st.paceTrack, st.paceHint = nil, nil
   packMod.despawnRivals(ctx)
   startzone.clear()
   st.raceMode, st.watchMode, st.loggingRival, st.lastWatchCrashes = false, false, false, 0

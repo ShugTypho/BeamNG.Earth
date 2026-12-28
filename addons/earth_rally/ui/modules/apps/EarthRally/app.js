@@ -16,6 +16,13 @@ angular.module('beamng.apps')
         '</div>' +
         '<div style="font-size:24px;font-variant-numeric:tabular-nums">{{ timer }}</div>' +
         '<div ng-if="data.bestTime != null">Personal best: {{ formatTime(data.bestTime) }}</div>' +
+        '<div ng-if="data.parTarget" style="font-size:12px;color:#e2e8f0">' +
+          '<span style="color:#facc15">Gold {{ formatTime(data.parTarget.gold) }}</span> &middot; ' +
+          '<span style="color:#cbd5e1">Silver {{ formatTime(data.parTarget.silver) }}</span> &middot; ' +
+          '<span style="color:#d97706">Bronze {{ formatTime(data.parTarget.bronze) }}</span>' +
+          '<span style="color:#94a3b8"> ({{ data.parTarget.className || "?" }}<span ng-if="data.parTarget.pi"> PI {{ data.parTarget.pi | number:0 }}</span>, {{ data.parTarget.avgKmh | number:0 }} km/h)</span>' +
+        '</div>' +
+        '<div ng-if="data.parMedal" style="font-weight:bold;color:#facc15">Medal: {{ data.parMedal }}</div>' +
         '<div ng-if="data.penalty > 0">Penalties: +{{ formatTime(data.penalty) }}</div>' +
         '<div ng-if="data.splitIndex">Checkpoint {{ data.splitIndex }} vs previous best: ' +
           '{{ data.splitDelta == null ? "--" : formatDelta(data.splitDelta) }}</div>' +
@@ -53,7 +60,23 @@ angular.module('beamng.apps')
           '<button ng-click="action(\'teleport\')" ng-disabled="busy || active || !canTeleport()">Teleport</button> ' +
           '<button ng-click="action(\'start\')" ng-disabled="busy || !canStart()">Start</button> ' +
           '<button ng-click="action(\'cancel\')" ng-disabled="busy || (!active && !data.held)">Cancel</button> ' +
-          '<button ng-click="toggleAiMenu()">{{ showAiMenu ? \'Hide AI Menu\' : \'AI Menu\' }}</button>' +
+          '<button ng-click="action(\'estimatePar\')" ng-disabled="busy || !data.routeReady">Estimate Par</button> ' +
+          '<button ng-click="toggleAiMenu()">{{ showAiMenu ? \'Hide AI Menu\' : \'AI Menu\' }}</button> ' +
+          '<button ng-click="toggleCodriverMenu()">{{ showCodriverMenu ? \'Hide Co-Driver\' : \'Co-Driver\' }}</button>' +
+        '</div>' +
+        '<div ng-if="showCodriverMenu" style="margin:6px 0;padding:6px;border:1px solid rgba(255,255,255,.2);font-size:12px">' +
+          '<div>Pacenotes: <button ng-click="togglePacenotes()" ng-disabled="busy">' +
+            '{{ pacenoteVal(\'enabled\', true) ? \'On\' : \'Off\' }}</button> ' +
+            '<span ng-if="data.pacenotes && data.pacenotes.noteCount > 0" style="color:#94a3b8">({{ data.pacenotes.noteCount }} calls)</span></div>' +
+          '<div style="margin:4px 0">Voice: <button ng-click="cycleVoice()" ng-disabled="busy">{{ voiceLabel() }}</button> ' +
+            'Style: <button ng-click="toggleStyle()" ng-disabled="busy">{{ styleLabel() }}</button></div>' +
+          '<div>Timing lead: <button ng-click="stepLeadTime(-0.25)" ng-disabled="busy">-</button> ' +
+            '{{ pacenoteVal(\'leadTime\', 3.5) | number:2 }}s ' +
+            '<button ng-click="stepLeadTime(0.25)" ng-disabled="busy">+</button></div>' +
+          '<div style="margin:4px 0">Audio: <button ng-click="togglePaceAudio()" ng-disabled="busy">' +
+            '{{ pacenoteVal(\'audioEnabled\', true) ? \'On\' : \'Off\' }}</button> ' +
+            'Visuals: <button ng-click="togglePaceVisual()" ng-disabled="busy">' +
+            '{{ pacenoteVal(\'visualEnabled\', true) ? \'On\' : \'Off\' }}</button></div>' +
         '</div>' +
         '<div ng-if="showAiMenu" style="margin:6px 0;padding:6px;border:1px solid rgba(255,255,255,.2);font-size:12px">' +
           '<div>Rivals: <button ng-click="setRivalCount(-1)" ng-disabled="busy || active">-</button> ' +
@@ -122,6 +145,7 @@ angular.module('beamng.apps')
       scope.stageMenuOpen = false
       scope.showAiMenu = false
       scope.showAiLab = false
+      scope.showCodriverMenu = false
       var polling = false
       var revision = 0
       var PARAM_BOUNDS = {
@@ -136,6 +160,11 @@ angular.module('beamng.apps')
       var DEBUG_MODES = ['off', 'trajectory', 'speeds']
       var PRESETS = ['stock', 'rally']
       var OPPONENT_MODES = ['match', 'mirror', 'D', 'C', 'B', 'A', 'S', 'X']
+      var VOICES = [
+        { id: 'ak', label: 'Alex Kihurani (US)' },
+        { id: 'dirtwheel', label: 'dirtwheel (US)' },
+        { id: 'rh', label: 'HighDef (UK)' },
+      ]
       function time(seconds) {
         var cs = Math.floor(Math.max(0, Number(seconds) || 0) * 100)
         var minutes = Math.floor(cs / 6000)
@@ -227,10 +256,54 @@ angular.module('beamng.apps')
         })
       }
       scope.action = function (method) {
-        if (['teleport', 'start', 'watch', 'cancel'].indexOf(method) !== -1) call(method)
+        if (['teleport', 'start', 'watch', 'cancel', 'estimatePar'].indexOf(method) !== -1) call(method)
       }
       scope.toggleAiMenu = function () {
         scope.showAiMenu = !scope.showAiMenu
+      }
+      scope.toggleCodriverMenu = function () {
+        scope.showCodriverMenu = !scope.showCodriverMenu
+      }
+      scope.pacenoteVal = function (key, fallback) {
+        var pn = scope.data.pacenotes
+        return pn && pn[key] != null ? pn[key] : fallback
+      }
+      scope.togglePacenotes = function () {
+        call('setPacenotesEnabled', scope.pacenoteVal('enabled', true) ? 'false' : 'true')
+      }
+      scope.togglePaceAudio = function () {
+        call('setPacenotesAudio', scope.pacenoteVal('audioEnabled', true) ? 'false' : 'true')
+      }
+      scope.togglePaceVisual = function () {
+        call('setPacenotesVisual', scope.pacenoteVal('visualEnabled', true) ? 'false' : 'true')
+      }
+      scope.voiceLabel = function () {
+        var id = scope.pacenoteVal('voice', 'ak')
+        for (var i = 0; i < VOICES.length; i++) {
+          if (VOICES[i].id === id) return VOICES[i].label
+        }
+        return VOICES[0].label
+      }
+      scope.cycleVoice = function () {
+        var id = scope.pacenoteVal('voice', 'ak')
+        var idx = 0
+        for (var i = 0; i < VOICES.length; i++) {
+          if (VOICES[i].id === id) { idx = i; break }
+        }
+        var next = VOICES[(idx + 1) % VOICES.length]
+        call('setPacenotesVoice', '"' + next.id + '"')
+      }
+      scope.styleLabel = function () {
+        return scope.pacenoteVal('style', 'enthusiast') === 'casual' ? 'Casual' : 'Enthusiast (1-6)'
+      }
+      scope.toggleStyle = function () {
+        var next = scope.pacenoteVal('style', 'enthusiast') === 'casual' ? 'enthusiast' : 'casual'
+        call('setPacenotesStyle', '"' + next + '"')
+      }
+      scope.stepLeadTime = function (step) {
+        var cur = Number(scope.pacenoteVal('leadTime', 3.5))
+        var next = Math.round((cur + step) * 100) / 100
+        if (isFinite(next)) call('setPacenotesLeadTime', Math.max(1.5, Math.min(6.0, next)))
       }
       scope.rivalCount = function () {
         return scope.data.rivalCount != null ? Number(scope.data.rivalCount) : 0
