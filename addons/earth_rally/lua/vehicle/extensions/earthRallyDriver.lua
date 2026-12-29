@@ -43,6 +43,8 @@ local CFG = {
   AVOID_DIST_MAX = 120.0,         -- max path-s lookahead for car avoidance (m)
   AVOID_LAT_MAX = 2.6,            -- lateral overlap threshold for car avoidance (m)
   AVOID_STOP_GAP = 7.5,           -- bumper-to-bumper safety gap for stopped cars (m)
+  FOLLOW_COAST_LO = -0.5,         -- dv (m/s) below which gentle trailing brake begins while avoid-limited
+  FOLLOW_COAST_HI = 0.2,          -- dv (m/s) above which gentle trailing throttle resumes while avoid-limited
   PATH_TTL_S = 8.0,               -- expire stale paths if GE stops heartbeating/updating (s)
   OBSTACLE_TTL_S = 1.5,           -- expire stale GE obstacle snapshots (s)
   TELEMETRY_INTERVAL_S = 0.25,    -- vehicle->GE push interval ONLY when Watch AI logging is active
@@ -213,7 +215,7 @@ function M.updateGFX(dt)
   -- Car's current rightward offset from the path, and C2 tactical overtaking / obstacle avoidance.
   local carLat = (pos.x - cx) * nx + (pos.y - cy) * ny
   local avoidShift, avoidDp, avoidDpp, avoidDppLead, avoidCap =
-    overtake.update(st, CFG, navigation, speedplan, dt, sAt, carLat, speed, rL, rR, curvLead)
+    overtake.update(st, CFG, navigation, speedplan, dt, sAt, carLat, speed, rL, rR, curvLead, pos.z, kHere)
 
   -- Cross-track error (positive when target path + smooth lateral shift is to the RIGHT of front axle).
   local eY = -carLat + avoidShift
@@ -275,13 +277,16 @@ function M.updateGFX(dt)
   if math.abs(avoidShift) > 1.2 and math.abs(kHere) > 0.008 then
     vTarget = vTarget * 0.92
   end
-  if avoidCap and avoidCap < vTarget then vTarget = avoidCap end
   if st.params.speedCap and st.params.speedCap < vTarget then vTarget = st.params.speedCap end
+  local vLine = vTarget
+  local activeAvoidCap = overtake.smoothAvoidCap(st, CFG, dt, avoidCap, vLine)
+  local avoidLimited = activeAvoidCap ~= nil and activeAvoidCap < vTarget
+  if avoidLimited then vTarget = activeAvoidCap end
 
-  -- Planned deceleration feedforward along the speed profile (scaled to ~14 m/s^2 full-pedal brake,
-  -- capped at 0.65 so it trail-brakes smoothly instead of slamming 100% brake on turn-in),
+  -- Planned deceleration feedforward along the unobstructed racing line (NOT avoidCap!)
+  -- scaled to ~14 m/s^2 full-pedal brake, capped at 0.65 for smooth trail-braking,
   -- plus downhill gravity feedforward from vehicle pitch (dir.z = sin(pitch) < 0 when nose-down).
-  local aPlan = (vTarget * vTarget - vHere * vHere) / (2.0 * spdLead)
+  local aPlan = (vLine * vLine - vHere * vHere) / (2.0 * spdLead)
   local brakeFF = aPlan < -1.0 and clamp(-aPlan / 14.0, 0.0, 0.65) or 0.0
   local dv = vTarget - vFwd
   local pitchSin = clamp(dir.z or 0.0, -0.30, 0.30)
@@ -300,6 +305,10 @@ function M.updateGFX(dt)
     brake = clamp((absPsi - 0.50) * 0.45, 0.10, 0.45)
   elseif brakeFF > 0.05 and dv < 0.1 then
     brake = clamp(brakeFF + math.max(0.0, -dv) * CFG.KP_BRAKE, 0.0, 1.0)
+  elseif avoidLimited and dv <= CFG.FOLLOW_COAST_HI then
+    if dv < CFG.FOLLOW_COAST_LO then
+      brake = clamp((CFG.FOLLOW_COAST_LO - dv) * CFG.KP_BRAKE, 0.0, 1.0)
+    end
   elseif dv >= -0.3 then
     if math.abs(kHere) > 0.08 and absPsi > 0.25 and speed > 3.0 then
       -- Tight hairpin coast/roll phase: let the front tires rotate the car off-throttle until lined up for exit.
@@ -312,7 +321,10 @@ function M.updateGFX(dt)
       if math.abs(steerCmd) > 0.90 and absPsi > 0.25 and speed > 2.0 then
         thrCap = math.min(thrCap, 0.30)
       end
-      throttle = clamp(0.15 + dv * CFG.KP_THROTTLE, 0.0, thrCap)
+      local baseThr = avoidLimited
+        and (0.10 + (dv - CFG.FOLLOW_COAST_HI) * CFG.KP_THROTTLE)
+        or (0.15 + dv * CFG.KP_THROTTLE)
+      throttle = clamp(baseThr, 0.0, thrCap)
     end
   else
     brake = clamp(brakeFF * 0.5 + (-dv - 0.2) * CFG.KP_BRAKE, 0.0, 1.0)
@@ -381,6 +393,13 @@ function M.setObstacles(flat)
   st.obstaclesAge = 0.0
 end
 
+local function resetTransientState()
+  st.lastSteer, st.betaEma = 0.0, 0.0
+  st.muSmooth, st.prevSpd, st.muPollTimer = nil, nil, 0.0
+  st.curIdx, st.needFullSearch, st.wheelBaseMeasured = 1, true, false
+  overtake.reset(st)
+end
+
 function M.setActive(on)
   local want = on == true
   if want == st.active then return end
@@ -395,30 +414,19 @@ function M.setActive(on)
         controller.mainController.setGearboxMode('arcade')
       end
     end
-    st.lastSteer = 0.0
-    st.betaEma = 0.0
-    st.curIdx = 1
-    st.needFullSearch = true
-    st.wheelBaseMeasured = false
     st.maxSteerRad = CFG.MAX_STEER_RAD
-    st.aeroDownCoef, st.brkScale, st.lastBrkScale, st.prevSpd = 0.0, 1.0, 1.0, nil
+    st.aeroDownCoef, st.brkScale, st.lastBrkScale = 0.0, 1.0, 1.0
     st.muLogged = false
-    st.muSmooth, st.prevSpd = nil, nil
-    st.muPollTimer = 0.0
-    overtake.reset(st)
+    resetTransientState()
   else
     driveCar(0, 0, 0, 0)
     if st.savedGearboxMode ~= nil and controller and controller.mainController and controller.mainController.setGearboxMode then
       controller.mainController.setGearboxMode(st.savedGearboxMode)
     end
     st.savedGearboxMode = nil
-    st.path, st.tailK = nil, 0.0
-    st.obstacles = nil
-    st.lastSteer = 0.0
-    st.betaEma = 0.0
-    st.telemetryEnabled = false
-    st.telemetryTimer = 0.0
-    overtake.reset(st)
+    st.path, st.tailK, st.obstacles = nil, 0.0, nil
+    st.telemetryEnabled, st.telemetryTimer = false, 0.0
+    resetTransientState()
   end
 end
 
@@ -463,17 +471,9 @@ function M.isActive()
 end
 
 function M.onExtensionLoaded()
-  st.active = false
-  st.telemetryEnabled = false
-  st.telemetryTimer = 0.0
-  st.path, st.tailK = nil, 0.0
-  st.obstacles = nil
-  st.lastSteer = 0.0
-  st.betaEma = 0.0
-  st.muSmooth, st.prevSpd = nil, nil
-  st.muPollTimer = 0.0
-  st.wheelBaseMeasured = false
-  overtake.reset(st)
+  st.active, st.telemetryEnabled, st.telemetryTimer = false, false, 0.0
+  st.path, st.tailK, st.obstacles = nil, 0.0, nil
+  resetTransientState()
 end
 
 function M.onExtensionUnloaded()
@@ -481,14 +481,7 @@ function M.onExtensionUnloaded()
 end
 
 function M.onReset()
-  st.lastSteer = 0.0
-  st.betaEma = 0.0
-  st.muSmooth, st.prevSpd = nil, nil
-  st.muPollTimer = 0.0
-  st.curIdx = 1
-  st.needFullSearch = true
-  st.wheelBaseMeasured = false
-  overtake.reset(st)
+  resetTransientState()
   if st.active and controller and controller.mainController and controller.mainController.setGearboxMode then
     controller.mainController.setGearboxMode('arcade')
   end

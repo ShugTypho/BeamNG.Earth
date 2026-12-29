@@ -124,8 +124,9 @@ function M.projectInRange(path, px, py, startIdx, maxS)
     local segLen = math.sqrt(abx * abx + aby * aby)
     tx, ty = segLen > 1e-6 and (abx / segLen) or 1, segLen > 1e-6 and (aby / segLen) or 0
   end
+  local cz = (a.z or 0) + bestT * ((b.z or 0) - (a.z or 0))
   local sAt = a.s + bestT * (b.s - a.s)
-  return cx, cy, tx, ty, sAt, bestI, bestD2
+  return cx, cy, tx, ty, sAt, bestI, bestD2, cz
 end
 
 return M

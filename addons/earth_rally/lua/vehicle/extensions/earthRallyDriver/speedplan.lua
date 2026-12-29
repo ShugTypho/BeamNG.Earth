@@ -21,6 +21,7 @@ function M.rebuildSpeeds(st, cfg, calibration)
   if st.rolloverALat and st.rolloverALat < aLat then
     aLat = st.rolloverALat
   end
+  st.currentALat = aLat
   if not st.muLogged and log then
     st.muLogged = true
     local kFrontEff = st.kFrontBase * clamp(cfg.MU_SLIP_REF / math.max(mu, 0.45), 0.75, 2.4)

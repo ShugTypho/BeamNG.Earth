@@ -5,6 +5,7 @@ from lupa import lua51
 
 DEFAULT_SUITES = [
     'addons/earth_rally/tests/test_driver.lua',
+    'addons/earth_rally/tests/test_overtake.lua',
     'addons/earth_rally/tests/test_pacenotes.lua',
     'addons/earth_rally/tests/test_partime.lua',
     'addons/earth_rally/tests/test_rally.lua',

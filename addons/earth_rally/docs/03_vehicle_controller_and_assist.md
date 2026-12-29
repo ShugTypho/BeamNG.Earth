@@ -291,17 +291,23 @@ Let $dv = v_{\text{target}} - v_{\text{fwd}}$. Branches are evaluated in strict 
 
 ---
 
-## 6. Wheel-to-Wheel Overtaking Planner (`earthRallyDriver/overtake.lua`)
+## 6. Wheel-to-Wheel & Traffic Overtaking Planner (`earthRallyDriver/overtake.lua`, `overtakeScan.lua`)
 
-Reference implementation: `earthRallyDriver/overtake.lua` (`update`, `rolloutPassZone`, `evalQuintic`) and `earthRallyDriver/navigation.lua` (`projectInRange`).
+Reference implementation: `earthRallyDriver/overtake.lua` (`update`, `evalQuintic`, `computeLaneLen`), `earthRallyDriver/overtakeScan.lua` (`scanCorridor`, `rolloutCorridor`, `computeSafetyCap`), and `earthRallyDriver/navigation.lua` (`projectInRange`).
 
 ### 4-Tier Architecture
-1. **Physics-Constrained 2.5 s Frenet Rollout (`rolloutPassZone`)**: Projects nearby vehicles from `mapmgr.objects` (or GE fallback `st.obstacles`) into $(s_o, d_o)$ via `projectInRange`, rejects opposite-direction switchback traffic (`dot < -0.3`), and rolls out 10 × 0.25 s steps clamped to `path` speed and road corridor to measure minimum pass-zone clearance (`roomL`, `roomR`) and peak curvature (`maxK`).
-2. **Tactical State Machine & Hysteresis**: Transitions cleanly between `RACELINE`, `TRAILING`, `OVERTAKING_LEFT`, `OVERTAKING_RIGHT`, and `MERGING`, with `SIDE_LOCK_S = 1.25 s` side-choice lock, hairpin initiation block (`|k| > 0.045` for moving rivals), and a side-by-side "leave-a-car-width" overlap rule (`-6.5 m .. +3.5 m`). In `TRAILING` mode, holds the clamped racing line (`0.0`) instead of chasing rival lateral wander.
-3. **$C^2$ Hermite Quintic Lateral Trajectory**: Generates smooth $(d(s), d'(s), d''(s))$ polynomials over speed-scaled lane-change length `clamp(v*1.5, 18, 45) m`, feeding `d` into `eY`, `atan(d')` into `psiE` (kept separate from `psiPath` so longitudinal hairpin guards don't false-trip), and `d''` into `kHereEff`/`kRefEff`. Applies an 8% off-line cornering speed discount when `|avoidShift| > 1.2 m` in bends (`|k| > 0.008`).
-4. **Consistent 6 m Road Clearance & Hard Braking Safety Net**:
-   - Uses `HALF_CAR = 0.95 m`, `EDGE_PAD = 0.0 m`, and matched `MIN_PASS_ROOM = HARD_BRAKE_LAT = 1.90 m` (`STAY_PASS_ROOM = 1.75 m` hysteresis) so committed overtakes on 6.0 m OSM roads never deadlock against the hard brake.
-   - `followGap(cfg, vFwd, oSpdS)` uses a tight crawl gap (`4.2 + 0.3*vFwd` below `5 m/s` so grid launches roll off immediately behind 8 m spawns), `5.0 m` for moving rivals (`> 3 m/s`), and `AVOID_STOP_GAP = 7.5 m` for stopped/crashed obstacles.
+1. **Zero-Allocation Multi-Vehicle Corridor Scan (`overtakeScan.lua:scanCorridor`)**:
+   - Reads `mapmgr.getObjects()` (without filtering `o.active == false`, since BeamNG's `active` flag indicates player-seated rather than physics-active) and queries exact vehicle center, heading, width, and length via `obj:getObjectCenterPositionXYZ`, `getObjectDirectionVectorXYZ`, `getObjectInitialWidth`, and `getObjectInitialLength` (with fallbacks for headless tests / GE `st.obstacles`).
+   - Projects each vehicle's bounding box onto the road tangent/normal for true swept width/length, filters out overpass/underpass traffic (`|oz - cz| > 3.5 m`), rejects off-corridor switchback return legs, and tracks up to 12 corridor vehicles (same-direction threats, side-by-side overlaps, and oncoming traffic).
+   - Solo fast path: when no other vehicles are present, returns exact `0, 0, 0, 0, nil` with zero effect on solo AI behavior.
+2. **Adaptive Multi-Vehicle & Oncoming Rollout (`overtakeScan.lua:rolloutCorridor`)**:
+   - Scales the 12-step rollout horizon dynamically (`2.5–6.0 s`) to cover the actual intercept/pass zone, computing real mirror-to-mirror clearance (`MIN_MIRROR_GAP = 0.30 m`, `STAY_MIRROR_GAP = 0.15 m`) against road edges, other same-direction lane blockers, and oncoming traffic approaching within `tPass + 1.2 s`.
+3. **Tactical State Machine, Pinned-Replan Re-Anchoring & Grip-Safe Quintic (`overtake.lua`)**:
+   - Transitions cleanly between `RACELINE`, `TRAILING`, `OVERTAKING_LEFT`, `OVERTAKING_RIGHT`, and `MERGING`, with `SIDE_LOCK_S = 1.25 s` side-choice lock, hairpin initiation block (`|k| > 0.045`), oncoming-lane evasion, and 3-wide centered side-by-side holding.
+   - `onPathReset` re-anchors both longitudinal `s0` and lateral `(d0, dTarget, dCur)` by `carLat - lastCarLat` so GE `pinStart = pos` replans never swerve mid-overtake.
+   - Sizes the $C^2$ Hermite quintic lane-change length `laneLen` from both ground intercept distance and live lateral grip budget (`st.currentALat`), applying a combined-curvature speed cap in corners (`|kHere| > 0.004`).
+4. **Trajectory-Aware Hard Braking Safety Net (`overtakeScan.lua:computeSafetyCap`)**:
+   - Evaluates bumper-to-bumper `alongRear` across all corridor vehicles, relaxing the braking margin slightly (`0.95 * currentABrk` vs `0.75 * currentABrk`) during an active overtake whose planned quintic clears laterally before `fGap`, while holding full braking protection for trailing, blocked, or oncoming threats.
 
 ---
 
