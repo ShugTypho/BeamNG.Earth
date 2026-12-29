@@ -97,6 +97,28 @@
         { "name": "Checkpoint 7", "lat": 38.846022659324255, "lon": -105.05211508575692, "radius": 20 },
         { "name": "Finish", "lat": 38.83993, "lon": -105.044, "radius": 20 }
       ]
+    },
+    {
+      "name": "Großglockner",
+      "start": { "lat": 47.16806, "lon": 12.81402 },
+      "checkpoints": [
+        { "name": "Checkpoint 1", "lat": 47.151137821340384, "lon": 12.81219584882649, "radius": 20 },
+        { "name": "Checkpoint 2", "lat": 47.137425042109854, "lon": 12.808362521054931, "radius": 20 },
+        { "name": "Checkpoint 3", "lat": 47.12369827604518, "lon": 12.810531478054855, "radius": 20 },
+        { "name": "Checkpoint 4", "lat": 47.12094692540664, "lon": 12.823059846775095, "radius": 20 },
+        { "name": "Finish", "lat": 47.12354, "lon": 12.83077, "radius": 20 }
+      ]
+    },
+    {
+      "name": "Fuji",
+      "start": { "lat": 35.43031, "lon": 138.73858 },
+      "checkpoints": [
+        { "name": "Checkpoint 1", "lat": 35.41636, "lon": 138.73051311555054, "radius": 20 },
+        { "name": "Checkpoint 2", "lat": 35.40705337090556, "lon": 138.6957036773515, "radius": 20 },
+        { "name": "Checkpoint 3", "lat": 35.38361234104629, "lon": 138.69082913324974, "radius": 20 },
+        { "name": "Checkpoint 4", "lat": 35.38003132900005, "lon": 138.69709903655553, "radius": 20 },
+        { "name": "Finish", "lat": 35.39465, "lon": 138.73239, "radius": 20 }
+      ]
     }
   ]
 }
