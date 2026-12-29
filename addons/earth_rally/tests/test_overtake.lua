@@ -318,24 +318,26 @@ do
       tostring(collided), car.y, truckY))
 end
 
--- 11. Smooth car-following: trailing on a straight coasts in deadband without brakeFF=0.65 slam.
+-- 11. Smooth car-following: coast deadband, proportional brake, and corner-entry brakeFF suppression while trailing.
 do
   local narrowRoad = makeStraight(300, 1.5, 1.5)
   car = { x = 0, y = 10, z = 0, heading = 0, v = 18.2, yawRate = 0, mu = 1.4, L = 2.6, maxSteer = 0.56 }
   resetDriver(narrowRoad, 50)
-  -- Car ahead moving at 18 m/s right at follow gap (alongRear ~ 4.2 m -> avoidCap ~ 18.0 m/s, dv ~ -0.2 m/s).
-  setObjects({
-    [2] = { active = false, pos = makeVec3(0.0, 17.9, 0), vel = makeVec3(0, 18.0, 0), dirVec = makeVec3(0, 1, 0) },
-  })
+  setObjects({ [2] = { active = false, pos = makeVec3(0.0, 17.9, 0), vel = makeVec3(0, 18.0, 0), dirVec = makeVec3(0, 1, 0) } })
   driver.updateGFX(0.02)
-  check(lastCmd.brake == 0 and lastCmd.throttle == 0,
-    string.format('trailing in coast deadband produces zero brake/throttle (thr=%.3f brk=%.3f)', lastCmd.throttle, lastCmd.brake))
-
-  -- Stronger overspeed (dv ~ -2.0 m/s) applies smooth proportional braking without brakeFF=0.65 jump.
-  car.v = 20.0
+  check(lastCmd.brake == 0 and lastCmd.throttle == 0, string.format('trailing coast deadband (thr=%.3f brk=%.3f)', lastCmd.throttle, lastCmd.brake))
+  car.v = 20.0; driver.updateGFX(0.02)
+  check(lastCmd.brake > 0.35 and lastCmd.brake < 0.65, string.format('trailing proportional brake (brk=%.3f)', lastCmd.brake))
+  local cornerAhead = {}
+  for s = 0, 200, 4 do
+    cornerAhead[#cornerAhead + 1] = 0; cornerAhead[#cornerAhead + 1] = s; cornerAhead[#cornerAhead + 1] = 0
+    cornerAhead[#cornerAhead + 1] = (s >= 60 and s <= 120) and 0.016 or 0.0; cornerAhead[#cornerAhead + 1] = 1.5; cornerAhead[#cornerAhead + 1] = 1.5
+  end
+  car = { x = 0, y = 40, z = 0, heading = 0, v = 12.1, yawRate = 0, mu = 1.4, L = 2.6, maxSteer = 0.56 }
+  resetDriver(cornerAhead, 50)
+  setObjects({ [2] = { active = false, pos = makeVec3(0.0, 47.0, 0), vel = makeVec3(0, 12.0, 0), dirVec = makeVec3(0, 1, 0) } })
   driver.updateGFX(0.02)
-  check(lastCmd.brake > 0.35 and lastCmd.brake < 0.65,
-    string.format('trailing overspeed applies proportional brake without 0.65 FF slam (brk=%.3f)', lastCmd.brake))
+  check(lastCmd.brake < 0.05, string.format('trailing below upcoming corner speed suppresses brakeFF slam (brk=%.3f)', lastCmd.brake))
 end
 
 -- 12. Asymmetric avoidCapSmooth: 80 ms downward debounce (including initial engage) + crisp upward release ramp.

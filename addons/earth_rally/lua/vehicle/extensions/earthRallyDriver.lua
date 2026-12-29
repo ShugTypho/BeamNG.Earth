@@ -293,6 +293,9 @@ function M.updateGFX(dt)
   if pitchSin < -0.02 and (brakeFF > 0.0 or dv < 0.1) then
     brakeFF = clamp(brakeFF + (-CFG.G * pitchSin / 14.0), 0.0, 0.75)
   end
+  -- When trailing traffic below the unobstructed corner limit, suppress racing-line brakeFF
+  -- so it cannot slam 0.65 brake at dv ~ 0 and pre-empt the smooth follow coast band.
+  if avoidLimited and vFwd < vLine then brakeFF = 0.0 end
 
   local throttle, brake, pbrake = 0.0, 0.0, 0.0
   if vTarget < 0.3 and vFwd < 0.5 then
