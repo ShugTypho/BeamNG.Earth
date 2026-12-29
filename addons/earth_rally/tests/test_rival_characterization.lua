@@ -28,10 +28,10 @@ local expectedConstants = {
   SPEED_INTERVAL_S = 0.2, ROAD_REACH_M = 20, MIN_ROAD_DRIVABILITY = 0.5, NODE_REACH_M = 40,
   NODE_MIN_AHEAD_M = 15, UNLIMITED_SPEED = 200, TAIL_GRIP = 7.0, TAIL_SPEED_MIN = 12,
   TAIL_SPEED_MAX = 65, AGGRESSION = 1.0, AGGRESSION_MIN = 0.3, AGGRESSION_MAX = 2.0,
-  AVOID_CARS = true, RACING = true, RUBBER_BAND = false, RACING_LINE = false,
+  AVOID_CARS = true, RACING = true, RUBBER_BAND = false, RACING_LINE = true,
   RL_RESERVE_M = 100, AGG_STRAIGHT_BONUS = 0.35, AGG_TIGHT_DROP = 0.00,
   AGG_KAPPA_FAST = 0.008, AGG_KAPPA_TIGHT = 0.022, DEBUG_LOG = false, DEBUG_DRAW = 'off',
-  USE_AI_PARAMS = true, SPEED_PROFILE = 'ForwBack', PEDAL_ASSIST = true, CUSTOM_DRIVER = false,
+  USE_AI_PARAMS = true, SPEED_PROFILE = 'ForwBack', PEDAL_ASSIST = true, CUSTOM_DRIVER = true,
   TURN_FORCE = 2.2, EDGE_DIST = 0.0, AWARENESS_FORCE = 0.25, LOOK_AHEAD_KV = 0.60,
   FRICTION_MULT = 1.10, GRACE_S = 6, STUCK_SPEED = 2, STUCK_S = 2, FLIP_UP = 0.35, FLIP_S = 1.5,
 }
@@ -177,6 +177,7 @@ do
   _G.getObjectByID = function(id) return id == 101 and veh or nil end
   _G.map = makeStraightGraph(1500, 25, true)
   local r = rival.new()
+  r.setCustomDriver(false)
   check(r.attach(api, veh, stage, trk), 'getPath test attaches')
   check(r.go(), 'getPath test goes')
   r.update(api, 1.0, 1.0, { lat = 800 / M_PER_DEG, lon = 0, speed = 25 }, 0)
@@ -194,6 +195,7 @@ do
   _G.getObjectByID = function(id) return id == 102 and veh or nil end
   _G.map = makeStraightGraph(600, 25, false) -- no getPath -> walkGraph
   local r = rival.new()
+  r.setCustomDriver(false)
   r.attach(api, veh, stage, trk)
   r.go()
   r.update(api, 1.0, 1.0, { lat = 50 / M_PER_DEG, lon = 0, speed = 20 }, 0)
@@ -272,27 +274,28 @@ do
   r.despawn()
 end
 
--- 4. Stock AI racingLine receding-horizon (restart, _earthRallyOrigSetMap hook, RL_RELEASE_CMD)
+-- 4. Custom AI and racingLine are strictly coupled (on together, off together for Stock AI)
 do
   local api = makeApi()
   local veh, vst = makeVeh(104, 50, { speed = 20 })
   _G.getObjectByID = function(id) return id == 104 and veh or nil end
   _G.map = makeStraightGraph(900, 25, true)
   local r = rival.new()
-  r.setRacingLine(true)
+  check(r.status().customDriver == true and r.status().racingLine == true, 'customDriver and racingLine default ON together')
   r.attach(api, veh, stage, trk)
   r.go()
-  r.update(api, 1.0, 1.0, { lat = 50 / M_PER_DEG, lon = 0, speed = 20 }, 0)
-  local rlCmd = findCmd(vst.cmds, '_earthRallyOrigSetMap')
-  check(rlCmd ~= nil and rlCmd:find('ai.driveUsingPath{path=ids', 1, true) ~= nil,
-    'stock racingLine installs mapmgr hook and calls driveUsingPath with synthetic ids')
-  check(r.telemetry().diag.rlRestarts == 1, 'stock racingLine increments rlRestarts')
-
-  local beforeOff = #vst.cmds
-  r.setRacingLine(false)
-  local offCmd = findCmd(vst.cmds, '_earthRallyRLHold=false', beforeOff + 1)
+  r.setCustomDriver(false)
+  check(r.status().customDriver == false and r.status().racingLine == false,
+    'disabling customDriver disables racingLine for Stock AI')
+  local offCmd = findCmd(vst.cmds, '_earthRallyRLHold=false')
   check(offCmd ~= nil and offCmd:find('turnForceCoef=2.20', 1, true) ~= nil,
-    'disabling racingLine releases RL hold and restores turnForceCoef')
+    'disabling customDriver releases RL hold and restores turnForceCoef')
+  r.setCustomDriver(true)
+  check(r.status().customDriver == true and r.status().racingLine == true,
+    'enabling customDriver enables racingLine together')
+  r.setRacingLine(false)
+  check(r.status().customDriver == false and r.status().racingLine == false,
+    'disabling racingLine disables customDriver together')
   r.despawn()
 end
 

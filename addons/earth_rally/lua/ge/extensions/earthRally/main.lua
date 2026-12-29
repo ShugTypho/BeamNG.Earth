@@ -124,6 +124,7 @@ local function cancel(reason)
   local ok, why = release()
   st.previous, st.teleportDone, st.teleportTime, st.runVehicle = nil, nil, nil, nil
   st.alignPending, st.adhocTeleported = false, false
+  st.parTarget, st.parMedal = nil, nil
   st.state = 'idle'
   st.message = ok and reason or (reason .. ' ' .. why .. ' Press Cancel to retry.')
   if not ok and log then log('E', 'earthRally', why) end

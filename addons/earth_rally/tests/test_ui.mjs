@@ -118,10 +118,7 @@ intervalCallback()
 assert.equal(scope.debugDrawLabel(), 'Trajectory')
 scope.cycleDebugDraw()
 assert.ok(calls.some(code => code.includes('e.setDebugDraw("speeds")')))
-scope.applyPreset('stock')
-assert.ok(calls.some(code => code.includes('e.applyPreset("stock")')))
-scope.applyPreset('evil')
-assert.ok(!calls.some(code => code.includes('e.applyPreset("evil")')))
+assert.doesNotMatch(factory().template, /applyPreset\(/)
 assert.match(factory().template, /setRivalCount\(1\)/)
 assert.match(factory().template, /cycleOpponentMode\(\)/)
 assert.equal(scope.rivalCount(), 0)
@@ -149,11 +146,11 @@ scope.togglePedalAssist()
 assert.ok(calls.some(code => code.includes('e.setPedalAssist(true)')))
 assert.match(factory().template, /toggleCustomDriver\(\)/)
 scope.toggleCustomDriver()
-assert.ok(calls.some(code => code.includes('e.setCustomDriver(true)')))
-snapshot.customDriver = true
+assert.ok(calls.some(code => code.includes('e.setCustomDriver(false)')))
+snapshot.customDriver = false
 intervalCallback()
 scope.toggleCustomDriver()
-assert.ok(calls.some(code => code.includes('e.setCustomDriver(false)')))
+assert.ok(calls.some(code => code.includes('e.setCustomDriver(true)')))
 snapshot.ai.lineMargin = 0.55
 intervalCallback()
 scope.stepParam('lineMargin', 0.1)
@@ -202,6 +199,71 @@ intervalCallback()
 assert.equal(scope.canTeleport(), true)
 scope.selectStage(99)
 assert.ok(!calls.some(code => code.includes('e.select(99)')))
+// Minimize toggle & status/progress helpers
+assert.match(factory().template, /toggleMinimize\(\)/)
+assert.equal(scope.minimized, false)
+scope.stageMenuOpen = true
+scope.toggleMinimize()
+assert.equal(scope.minimized, true)
+assert.equal(scope.stageMenuOpen, false)
+scope.toggleMinimize()
+assert.equal(scope.minimized, false)
+// Mutually exclusive drawers
+scope.showAiMenu = true
+scope.toggleCodriverMenu()
+assert.equal(scope.showCodriverMenu, true)
+assert.equal(scope.showAiMenu, false)
+scope.toggleAiMenu()
+assert.equal(scope.showAiMenu, true)
+assert.equal(scope.showCodriverMenu, false)
+// Status badge & progress bar
+snapshot.state = 'running'
+snapshot.nextCheckpoint = 3
+snapshot.checkpointCount = 4
+intervalCallback()
+assert.equal(scope.statusBadgeText(), 'LIVE')
+assert.equal(scope.statusBadgeClass(), 'live')
+assert.equal(scope.progressPct(), 50)
+snapshot.state = 'countdown'
+snapshot.countdown = 2
+intervalCallback()
+assert.equal(scope.statusBadgeText(), 'T-2')
+assert.equal(scope.statusBadgeClass(), 'cd')
+snapshot.state = 'finished'
+snapshot.parMedal = 'Gold'
+intervalCallback()
+assert.equal(scope.statusBadgeText(), 'GOLD')
+assert.equal(scope.statusBadgeClass(), 'gold')
+assert.equal(scope.progressPct(), 100)
+// Verify every ng-click button in the template reaches its scope handler & real main.lua export
+const mainLua = readFileSync(new URL('../lua/ge/extensions/earthRally/main.lua', import.meta.url), 'utf8')
+const luaExports = new Set([...mainLua.matchAll(/^function M\.(\w+)\s*\(/gm)].map(m => m[1]))
+const clickExprs = [...factory().template.matchAll(/ng-click="([^"]+)"/g)].map(m => m[1])
+assert.ok(clickExprs.length >= 40, 'expected all UI buttons to have ng-click handlers')
+const callsBeforeAudit = calls.length
+snapshot.state = 'ready'
+snapshot.held = false
+snapshot.pacenotes = { enabled: true, audioEnabled: true, visualEnabled: true, voice: 'ak', style: 'enthusiast', leadTime: 3.5 }
+intervalCallback()
+const localOnly = new Set(['toggleMinimize', 'toggleStages', 'toggleCodriverMenu', 'toggleAiMenu', 'toggleAiLab'])
+for (const expr of clickExprs) {
+  const fnMatch = expr.match(/^(\w+)\((.*)\)$/)
+  assert.ok(fnMatch, `unexpected ng-click expression: ${expr}`)
+  const [, fnName] = fnMatch
+  assert.equal(typeof scope[fnName], 'function', `missing scope.${fnName} for ng-click="${expr}"`)
+  const before = calls.length
+  const evalExpr = expr.replace(/\bs\.index\b/g, '2')
+  vm.runInNewContext(`scope.${evalExpr}`, { scope })
+  if (!localOnly.has(fnName)) {
+    const emitted = calls.slice(before).filter(c => !c.includes('e.status()'))
+    assert.ok(emitted.length > 0, `ng-click="${expr}" did not trigger any Lua call`)
+    for (const code of emitted) {
+      const m = code.match(/\be\.(\w+)\(/)
+      assert.ok(m && luaExports.has(m[1]), `Lua call e.${m && m[1]} from ng-click="${expr}" not found in main.lua`)
+    }
+  }
+}
+assert.ok(calls.length > callsBeforeAudit)
 handler()
 assert.equal(cleared, true)
-console.log('earth rally UI: passed')
+console.log(`earth rally UI: passed (${clickExprs.length} buttons verified against main.lua)`)

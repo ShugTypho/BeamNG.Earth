@@ -245,6 +245,7 @@ function M.stepRunning(ctx, a, dtReal, dtSim)
         if ctx.parTime and st.parTarget then
           st.parMedal = ctx.parTime.medalForTime(st.parTarget, splitTime)
         end
+        st.parTarget = nil
         if ctx.pacenotes then ctx.pacenotes.finish() end
         st.paceTrack, st.paceHint = nil, nil
         if st.watchMode then

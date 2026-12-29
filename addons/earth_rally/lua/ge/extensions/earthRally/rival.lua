@@ -43,7 +43,7 @@ M.AGGRESSION_MAX = 2.0
 M.AVOID_CARS = true
 M.RACING = true
 M.RUBBER_BAND = false
-M.RACING_LINE = false
+M.RACING_LINE = true
 M.LINE_MARGIN = raceline.DEFAULT_MARGIN
 -- Receding horizon: keep a fixed lookahead reserve at the far end of the ~400 m streamed window so the
 -- free far boundary only shapes the near line and is re-solved once more road streams in.
@@ -59,7 +59,7 @@ M.DEBUG_DRAW = 'off'
 M.USE_AI_PARAMS = true
 M.SPEED_PROFILE = 'ForwBack'
 M.PEDAL_ASSIST = true
-M.CUSTOM_DRIVER = false
+M.CUSTOM_DRIVER = true
 M.TURN_FORCE = 2.2
 M.EDGE_DIST = 0.0
 M.AWARENESS_FORCE = 0.25

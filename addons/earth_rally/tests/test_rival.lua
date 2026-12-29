@@ -107,6 +107,8 @@ beamngEarth_api = {
 }
 local rally = require('earthRally/main')
 rally.onExtensionLoaded()
+T.check(rally.status().customDriver == true, 'customDriver defaults to on')
+rally.setCustomDriver(false)
 rally.teleport()
 rally.onBeamNGEarthTeleported()
 rally.onUpdate(1, 1)

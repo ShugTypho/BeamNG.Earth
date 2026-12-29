@@ -229,6 +229,20 @@ T.check(not rally.start(), 'cannot restart Current GPS Route while already at de
 T.check(rally.select(1) and rally.select(0) and not rally.status().canTeleport,
   'switching stages clears stale adhocStage')
 
+-- Estimate Par clears on cancel and on finish (after computing parMedal)
+pos.lat, pos.lon, pos.speed = 0, 0, 0
+T.check(rally.estimatePar() and rally.status().parTarget ~= nil, 'estimatePar populates parTarget')
+T.check(rally.start() and rally.cancel() and rally.status().parTarget == nil and rally.status().parMedal == nil,
+  'cancel clears parTarget and parMedal')
+T.check(rally.estimatePar() and rally.status().parTarget ~= nil, 'estimatePar populates parTarget before finish')
+T.check(rally.start(), 'starts stage with parTarget')
+rally.onUpdate(3, 3)
+pos.lat, pos.speed = .0012, 100
+rally.onUpdate(1, 1)
+T.check(rally.status().state == 'finished' and rally.status().parMedal ~= nil and rally.status().parTarget == nil,
+  'finish computes parMedal and clears parTarget so it does not carry over')
+pos.lat, pos.lon, pos.speed = 0, 0, 0
+
 -- Roster fallback when gameplay_vehiclePerformance is not loaded (freeroam)
 do
   local roster = require('earthRally/roster')

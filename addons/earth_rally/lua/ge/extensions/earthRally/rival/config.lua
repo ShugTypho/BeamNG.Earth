@@ -95,38 +95,32 @@ function M.attach(self, cfg, trackMod, cmdMod, st)
     return true
   end
 
-  -- Whether the custom vehicle-Lua Stanley+QSS controller (earthRallyDriver) replaces stock ai.lua.
+  -- Whether the custom vehicle-Lua Stanley+QSS controller (earthRallyDriver) and online racing-line
+  -- solver are enabled together (Stock AI always runs without racingLine).
   function self.setCustomDriver(value)
     if type(value) ~= 'boolean' then return false, 'Invalid custom-driver setting.' end
     st.customDriver = value
-    if st.customDriver then st.racingLine = true end
+    st.racingLine = value
     st.planEnd, st.lastTail, st.rlCommitted, st.rlCommittedEndS, st.rlForceStart, st.lastSentAgg, st.lastSentAware = nil, nil, nil, nil, true, nil, nil
     local obj = cmdMod.object(st.id)
     if obj and (st.state == 'racing' or st.state == 'held') then
       if st.customDriver then
         cmdMod.command(obj, cmdMod.RL_RELEASE_CMD .. '; ' .. cmdMod.debugDrawSnippet('off') .. '; ' .. cmdMod.customDriverCmd(true))
       else
-        cmdMod.command(obj, cmdMod.customDriverCmd(false) .. (st.debugDraw ~= 'off' and ('; ' .. cmdMod.debugDrawSnippet(st.debugDraw)) or ''))
+        local tf = st.aiParams and st.params.turnForceCoef or 2.0
+        cmdMod.command(obj, cmdMod.customDriverCmd(false) .. '; ' .. cmdMod.RL_RELEASE_CMD
+          .. string.format('; if ai.setParameters then ai.setParameters({turnForceCoef=%.2f, springForceIntegratorDispLim=0.1}) end', tf)
+          .. (st.debugDraw ~= 'off' and ('; ' .. cmdMod.debugDrawSnippet(st.debugDraw)) or ''))
       end
       if st.state == 'racing' and not st.holding then st.driveTimer = cfg.DRIVE_INTERVAL_S end
     end
     return true
   end
 
-  -- Whether the online 450 m minimum-curvature racing-line solver is enabled.
+  -- Coupled with customDriver: toggling racingLine toggles Custom AI + racingLine together.
   function self.setRacingLine(value)
     if type(value) ~= 'boolean' then return false, 'Invalid racing-line setting.' end
-    st.racingLine = value
-    st.planEnd, st.lastTail, st.rlCommitted, st.rlCommittedEndS, st.rlForceStart = nil, nil, nil, nil, true
-    local obj = cmdMod.object(st.id)
-    if obj and st.state == 'racing' and not st.holding then
-      if not st.racingLine and not st.customDriver then
-        local tf = st.aiParams and st.params.turnForceCoef or 2.0
-        cmdMod.command(obj, cmdMod.RL_RELEASE_CMD .. string.format('; if ai.setParameters then ai.setParameters({turnForceCoef=%.2f, springForceIntegratorDispLim=0.1}) end', tf))
-      end
-      st.driveTimer = cfg.DRIVE_INTERVAL_S
-    end
-    return true
+    return self.setCustomDriver(value)
   end
 
   -- Live tuning for individual ai.setParameters keys and lineMargin.
