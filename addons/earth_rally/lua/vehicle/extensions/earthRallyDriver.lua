@@ -279,7 +279,7 @@ function M.updateGFX(dt)
   end
   if st.params.speedCap and st.params.speedCap < vTarget then vTarget = st.params.speedCap end
   local vLine = vTarget
-  local activeAvoidCap = overtake.smoothAvoidCap(st, CFG, dt, avoidCap, vLine)
+  local activeAvoidCap = overtake.smoothAvoidCap(st, CFG, dt, avoidCap, vLine, vFwd)
   local avoidLimited = activeAvoidCap ~= nil and activeAvoidCap < vTarget
   if avoidLimited then vTarget = activeAvoidCap end
 

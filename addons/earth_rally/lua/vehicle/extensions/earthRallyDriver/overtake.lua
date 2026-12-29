@@ -52,17 +52,19 @@ function M.onPathReset(st)
 end
 
 -- Advance grip-bounded critically-damped 2nd-order lateral smoother toward `dGoal`.
--- Works seamlessly from 0 m/s crawl (no stopped-car deadlock) to 60 m/s highway speeds.
+-- Linear inner zone eliminates sqrt(|err|) chatter near dGoal; parabolic outer cap keeps lane changes crisp.
 local function stepSmoother(ot, st, dt, vFwd, kHere, dGoal, lo, hi)
-  local aLat = st.currentALat or (st.currentABrk / 0.9) or 7.0
-  local aUsed = vFwd * vFwd * math.abs(kHere or 0.0)
-  local aBudget = clamp(0.65 * aLat - 0.5 * aUsed, 2.0, 0.65 * aLat)
-  local vLatMax = clamp(math.max(2.5, vFwd * 0.18), 2.5, 4.2)
+  local aBudget = scan.latAccelBudget(st, vFwd, kHere)
+  local vLatMax = scan.latVelMax(vFwd)
 
   local err = dGoal - ot.dCur
-  local vStop = math.sqrt(2.0 * aBudget * 0.60 * math.abs(err))
-  local vWant = (err >= 0.0 and 1.0 or -1.0) * math.min(vLatMax, vStop)
-  local aCmd = clamp((vWant - ot.dDot) / 0.12, -aBudget, aBudget)
+  local absErr = math.abs(err)
+  local tauV = 0.125
+  local kPos = 0.25 / tauV -- critical damping (zeta = 1.0) in the linear inner zone
+  local vBrake = math.sqrt(2.0 * aBudget * 0.60 * absErr)
+  local vMag = math.min(vLatMax, math.min(kPos * absErr, vBrake))
+  local vWant = (err >= 0.0 and 1.0 or -1.0) * vMag
+  local aCmd = clamp((vWant - ot.dDot) / tauV, -aBudget, aBudget)
 
   local stepDt = clamp(dt or 0.02, 0.0, 0.1)
   local dDot = clamp(ot.dDot + aCmd * stepDt, -vLatMax, vLatMax)
@@ -148,25 +150,26 @@ function M.update(st, cfg, navigation, speedplan, dt, carS, carLat, vFwd, rL, rR
   return d, dp, dpp, dppLead, capV
 end
 
--- Asymmetric avoidCap release ramp with 60 ms downward glitch debounce, scaled to live grip.
-function M.smoothAvoidCap(st, cfg, dt, avoidCap, vLine)
+-- Asymmetric avoidCap filter with 80 ms downward glitch debounce (including on initial engage)
+-- so 1-2 frame phantom spikes never latch a 1-second full-brake stab, plus crisp release on clear.
+function M.smoothAvoidCap(st, cfg, dt, avoidCap, vLine, vFwd)
   local ot = st.overtake
   if not ot then return avoidCap end
   local aLat = st.currentALat or 9.0
   local rate = (cfg and cfg.AVOID_CAP_RELEASE_RATE) or (aLat * 2.0)
   if avoidCap then
-    if not ot.avoidCapSmooth then
-      ot.avoidCapSmooth = avoidCap
-    elseif avoidCap < ot.avoidCapSmooth then
-      local alpha = dt and dt > 0.0 and clamp(dt / 0.06, 0.0, 1.0) or 1.0
-      ot.avoidCapSmooth = ot.avoidCapSmooth + alpha * (avoidCap - ot.avoidCapSmooth)
+    local base = ot.avoidCapSmooth or math.min(vLine or avoidCap, math.max(vFwd or (vLine or avoidCap), avoidCap))
+    if avoidCap < base then
+      local alpha = dt and dt > 0.0 and clamp(dt / 0.08, 0.0, 1.0) or 1.0
+      ot.avoidCapSmooth = base + alpha * (avoidCap - base)
     else
-      ot.avoidCapSmooth = math.min(avoidCap, ot.avoidCapSmooth + rate * dt)
+      ot.avoidCapSmooth = math.min(avoidCap, base + rate * (dt or 0.0))
     end
     return ot.avoidCapSmooth
   elseif ot.avoidCapSmooth then
-    local relRate = ot.passing and (rate * 2.5) or rate
-    ot.avoidCapSmooth = ot.avoidCapSmooth + relRate * dt
+    local mult = ot.passing and 3.5 or 2.5
+    if vFwd and ot.avoidCapSmooth < vFwd - 2.0 then mult = 4.0 end
+    ot.avoidCapSmooth = ot.avoidCapSmooth + (rate * mult) * (dt or 0.0)
     if ot.avoidCapSmooth >= vLine then
       ot.avoidCapSmooth = nil
       return nil

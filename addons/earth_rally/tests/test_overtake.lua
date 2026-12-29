@@ -338,17 +338,17 @@ do
     string.format('trailing overspeed applies proportional brake without 0.65 FF slam (brk=%.3f)', lastCmd.brake))
 end
 
--- 12. Asymmetric avoidCapSmooth: 60 ms downward debounce + smooth upward release ramp.
+-- 12. Asymmetric avoidCapSmooth: 80 ms downward debounce (including initial engage) + crisp upward release ramp.
 do
   local st = { overtake = overtake.newState() }
   local cfg = { AVOID_CAP_RELEASE_RATE = 18.0 }
-  local c1 = overtake.smoothAvoidCap(st, cfg, 0.02, 20.0, 50.0)
-  local c2 = overtake.smoothAvoidCap(st, cfg, 0.02, 14.0, 50.0) -- 1-frame dip damped by 0.02/0.06 = 1/3 -> 18.0
-  local c3 = overtake.smoothAvoidCap(st, cfg, 0.02, nil, 50.0)  -- ramps up by 18 * 0.02 = 0.36
-  check(c1 == 20.0 and math.abs(c2 - 18.0) < 1e-4 and math.abs(c3 - 18.36) < 1e-4,
-    string.format('avoidCapSmooth debounces 1-frame dip and ramps up (c1=%.2f c2=%.2f c3=%.2f)', c1, c2, c3))
+  local c1 = overtake.smoothAvoidCap(st, cfg, 0.02, 20.0, 50.0, 50.0) -- initial 1-frame spike damped: 50 + 0.25*(20-50) = 42.5
+  local c2 = overtake.smoothAvoidCap(st, cfg, 0.02, 14.0, 50.0, 50.0) -- continues converging: 42.5 + 0.25*(14-42.5) = 35.375
+  local c3 = overtake.smoothAvoidCap(st, cfg, 0.02, nil, 50.0, 50.0)  -- crisp release when below vFwd
+  check(math.abs(c1 - 42.5) < 1e-4 and math.abs(c2 - 35.375) < 1e-4 and c3 > c2 + 1.0,
+    string.format('avoidCapSmooth debounces initial/1-frame dip and releases crisply (c1=%.2f c2=%.2f c3=%.2f)', c1, c2, c3))
   local cEnd = c3
-  for _ = 1, 120 do cEnd = overtake.smoothAvoidCap(st, cfg, 0.02, nil, 50.0) end
+  for _ = 1, 40 do cEnd = overtake.smoothAvoidCap(st, cfg, 0.02, nil, 50.0, 50.0) end
   check(cEnd == nil, 'avoidCapSmooth clears to nil once ramped up to vLine')
 end
 
@@ -437,47 +437,37 @@ do
     string.format('distant oncoming car ignored while imminent oncoming car brakes hard (far=%.2f near=%.2f)', brkFar, lastCmd.brake))
 end
 
--- 18. Convoy pass-through: after passing Car 1 in right lane, stays in clear left lane to pass Car 2
---     instead of weaving back right between them.
+-- 18. Convoy pass-through: stays in clear left lane between Car 1 and Car 2.
 do
   local road = makeStraight(600, 3.5, 3.5)
   car = { x = 1.5, y = 0, z = 0, heading = 0, v = 32.0, yawRate = 0, mu = 1.5, L = 2.6, maxSteer = 0.56 }
   resetDriver(road, 38)
-  local y1, y2 = 45.0, 85.0
-  local minXBetween, passedBoth, collided = 99.0, false, false
+  local y1, y2, minXBetween, passedBoth, collided = 45.0, 85.0, 99.0, false, false
   for step = 1, 500 do
-    y1 = y1 + 16.0 * 0.02
-    y2 = y2 + 16.0 * 0.02
+    y1, y2 = y1 + 16.0 * 0.02, y2 + 16.0 * 0.02
     setObjects({
       [2] = { active = false, pos = makeVec3(1.5, y1, 0), vel = makeVec3(0, 16.0, 0), dirVec = makeVec3(0, 1, 0) },
       [3] = { active = false, pos = makeVec3(1.5, y2, 0), vel = makeVec3(0, 16.0, 0), dirVec = makeVec3(0, 1, 0) },
     })
     if step % 20 == 0 then driver.heartbeat() end
-    driver.updateGFX(0.02)
-    stepCar(0.02)
-    if car.y > y1 + 10.0 and car.y < y2 - 5.0 and car.x > minXBetween then minXBetween = car.x end
-    if car.y > y1 + 10.0 and car.y < y2 - 5.0 and minXBetween == 99.0 then minXBetween = car.x end
-    if (math.abs(car.y - y1) < 4.2 or math.abs(car.y - y2) < 4.2) and math.abs(car.x - 1.5) < 1.85 then
-      collided = true; break
-    end
+    driver.updateGFX(0.02); stepCar(0.02)
+    if car.y > y1 + 10.0 and car.y < y2 - 5.0 and (minXBetween == 99.0 or car.x > minXBetween) then minXBetween = car.x end
+    if (math.abs(car.y - y1) < 4.2 or math.abs(car.y - y2) < 4.2) and math.abs(car.x - 1.5) < 1.85 then collided = true; break end
     if car.y > y2 + 15.0 then passedBoth = true; break end
   end
-  check(not collided and passedBoth and minXBetween < -0.5,
-    string.format('convoy pass-through stays left between Car 1 and Car 2 (collided=%s passed=%s maxXBetween=%.2f)',
-      tostring(collided), tostring(passedBoth), minXBetween))
+  check(not collided and passedBoth and minXBetween < -0.5, string.format('convoy pass-through stays left (col=%s pass=%s x=%.2f)', tostring(collided), tostring(passedBoth), minXBetween))
 end
 
--- 19. Road-centerline gap solver: right-lane car stays in right lane when racing line apexes left,
---     leaving full left-lane room open; stopped car at v=0.5 m/s steers around instead of deadlocking.
+-- 19. Gap solver: road-centerline, crawl-out, oncoming evasion, staggered 4-lane, true wall & tight squeeze.
 do
   local scan = require('earthRallyDriver/overtakeScan')
   local st = { currentABrk = 8.0, currentALat = 9.5, params = { aggression = 1.0 } }
   local ot = overtake.newState()
-  -- Right-lane traffic car (roadOff = +1.5 m) while racing line is currently at left edge (rL=1.5, rR=4.5).
-  local veh = { { s = 40, lat = 3.0, roadOff = 1.5, along = 40, alongRear = 37.6, alongFront = 47, rightRel = 3.0, spdS = 18, idx = 4, halfW = 0.95, halfL = 2.4, isOncoming = false, isOverlap = false } }
-  local dGoal, blocked = scan.solveFeasibleGoal(st, ot, veh, 1, 0.0, 30.0, 1.5, 4.5, 0.0, 0.0)
-  check(not blocked and dGoal <= 0.1, string.format('road-centerline gap solver sees open left lane (blocked=%s dGoal=%.2f)', tostring(blocked), dGoal))
-
+  local function mkV(lat, ro, al, spd, inc)
+    return { s = al, lat = lat, roadOff = ro, along = al, alongRear = al - 2.4, alongFront = al + 7, rightRel = lat, spdS = spd, idx = 4, halfW = 0.95, halfL = 2.4, isOncoming = inc or false, isOverlap = false }
+  end
+  local dGoal, blocked = scan.solveFeasibleGoal(st, ot, { mkV(3.0, 1.5, 40, 18) }, 1, 0.0, 30.0, 1.5, 4.5, 0.0, 0.0)
+  check(not blocked and dGoal <= 0.1, string.format('road-centerline gap solver sees open left lane (blk=%s d=%.2f)', tostring(blocked), dGoal))
   local road, passedStopped, collided = makeStraight(200, 4.7, 1.3), false, false
   car = { x = 0.0, y = 10, z = 0, heading = 0, v = 0.5, yawRate = 0, mu = 1.4, L = 2.6, maxSteer = 0.56 }
   resetDriver(road, 30)
@@ -489,11 +479,18 @@ do
     if car.y > 30.0 then passedStopped = true; break end
   end
   check(not collided and passedStopped, string.format('crawl-out breaks v=0 deadlock (col=%s pass=%s)', tostring(collided), tostring(passedStopped)))
-  -- Episode #1: ego in left lane (-2.8 m) facing oncoming car slightly right (-2.4 m) steers RIGHT into open lane.
-  local vehInc = { { s = 45, lat = -2.4, roadOff = -0.9, along = 45, alongRear = 42.6, alongFront = 52, rightRel = 0.4, spdS = -18, idx = 4, halfW = 0.95, halfL = 2.4, isOncoming = true, isOverlap = false } }
   ot.dCur, ot.dGoal = -2.8, -2.8
-  local dEvade, blkEvade = scan.solveFeasibleGoal(st, ot, vehInc, 1, -2.8, 22.0, 4.5, 1.5, 0.0, 0.0)
-  check(not blkEvade and dEvade > -0.5, string.format('left-lane oncoming evasion steers right (blk=%s dGoal=%.2f)', tostring(blkEvade), dEvade))
+  local dEvade, blkEvade = scan.solveFeasibleGoal(st, ot, { mkV(-2.4, -0.9, 45, -18, true) }, 1, -2.8, 22.0, 4.5, 1.5, 0.0, 0.0)
+  check(not blkEvade and dEvade > -0.5, string.format('left-lane oncoming evasion steers right (blk=%s d=%.2f)', tostring(blkEvade), dEvade))
+  ot = overtake.newState()
+  local dStag, blkStag = scan.solveFeasibleGoal(st, ot, { mkV(-4.5,-4.5,35,25), mkV(-1.5,-1.5,65,25), mkV(1.5,1.5,90,25), mkV(4.5,4.5,120,25) }, 4, 0.0, 55.0, 6.5, 6.5, 0.0, 0.0)
+  check(not blkStag and dStag > 3.0, string.format('staggered 4-lane opens farthest outer lane (blk=%s d=%.2f)', tostring(blkStag), dStag))
+  ot = overtake.newState(); ot.dCur, ot.dGoal = -2.5, -2.5
+  local dWall, blkWall = scan.solveFeasibleGoal(st, ot, { mkV(2.5,2.5,30,20), mkV(0,0,32,20), mkV(-2.5,-2.5,35,20) }, 3, -2.5, 40.0, 4.0, 4.0, 0.0, 0.0)
+  check(blkWall and dWall < -1.5, string.format('true wall holds current lane instead of swerving (blk=%s d=%.2f)', tostring(blkWall), dWall))
+  ot = overtake.newState()
+  local dSq, blkSq = scan.solveFeasibleGoal(st, ot, { mkV(-1.7,-1.7,35,25), mkV(1.7,1.7,35,25) }, 2, 0.0, 45.0, 4.85, 4.85, 0.0, 0.0)
+  check(not blkSq and math.abs(dSq) > 3.5, string.format('tight-squeeze uses outer edge when stable (blk=%s d=%.2f)', tostring(blkSq), dSq))
 end
 driver.setActive(false)
 print(string.format('earth rally overtake: %d passed, %d failed', passed, failed))
