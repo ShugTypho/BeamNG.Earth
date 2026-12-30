@@ -12,19 +12,27 @@ M.CHAIN_STEP_M = 25
 M.CHAIN_COUNT = 16
 M.CHAIN_SPAN_M = 450
 M.REPLAN_BELOW_M = 200
-M.PACE_START_M = 300
-M.PACE_FULL_M = 360
+M.PACE_START_M = 80
+M.PACE_FULL_M = 135
 M.PACE_MAX_SPEED = 50
-M.PACE_MIN_SPEED = 8
-M.HOLD_AHEAD_M = 400
-M.RESUME_AHEAD_M = 380
+M.PACE_MIN_SPEED = 3
+M.PACE_MIN_SCALE = 0.72
+M.HOLD_AHEAD_M = 200
+M.RESUME_AHEAD_M = 185
 M.EDGE_HOLD_M = 90
 M.EDGE_RESUME_M = 120
-M.MAX_BEHIND_M = 350
-M.RESPAWN_BEHIND_M = 30
+M.MAX_BEHIND_M = 150
+M.RESPAWN_BEHIND_M = 90
 M.RESPAWN_MAX_SPEED = 25
 M.RESPAWN_SPEED_SCALE = 0.25
+M.REPOSITION_SPEED_SCALE = 0.80
+M.FINISH_EXEMPT_M = 200
+M.RB_AHEAD_DROP = 0.18
+M.RB_BEHIND_START_M = 50
+M.RB_BEHIND_FULL_M = 130
+M.PACK_STAGGER_M = 12
 M.SPAWN_AHEAD_M = 8
+M.SPAWN_LAT_M = 3.0
 M.SETTLE_S = 1
 M.RESPAWN_SETTLE_S = 0.5
 M.DRIVE_INTERVAL_S = 1
@@ -78,8 +86,16 @@ M.pointAt = trackMod.pointAt
 M.direction = trackMod.direction
 M.curvatureAhead = trackMod.curvatureAhead
 
-function M.paceSpeed(gapVal, playerSpeed)
-  return trackMod.paceSpeed(M, gapVal, playerSpeed)
+function M.paceSpeed(gapVal, playerSpeed, slot)
+  return trackMod.paceSpeed(M, gapVal, playerSpeed, slot)
+end
+
+function M.paceScale(gapVal, slot, nearFinish)
+  return trackMod.paceScale(M, gapVal, slot, nearFinish)
+end
+
+function M.rubberBandSkill(baseSkill, gapVal, slot, nearFinish)
+  return trackMod.rubberBandSkill(M, baseSkill, gapVal, slot, nearFinish)
 end
 
 function M.tailSpeed(track, s)
@@ -125,7 +141,7 @@ function M.new()
     st.hint, st.playerHint, st.driveTimer, st.speedTimer, st.respawnWait, st.staleCooldown = nil, nil, 0, 0, 0, 0
     st.planEnd, st.lastChain, st.lastRawIds, st.lastTail = nil, nil, nil, nil
     st.rlCommitted, st.rlCommittedEndS, st.rlForceStart = nil, nil, false
-    st.lastSpeedCap, st.lastSentAgg, st.lastSentAware, st.launchRevved = nil, nil, nil, false
+    st.lastSpeedCap, st.lastPaceScale, st.lastSentAgg, st.lastSentAware, st.launchRevved = nil, nil, nil, nil, false
     st.lastGeo, st.wasRebasing, st.holding, st.assisted, st.logging = nil, false, false, false, false
     st.grace, st.stuckT, st.flipT, st.kick = 0, 0, 0, nil
     st.crashes, st.replanSeq, st.rlAppends, st.rlRestarts, st.mapSwaps = 0, 0, 0, 0, 0
@@ -147,18 +163,33 @@ function M.new()
     if not dx then reset() return false, 'Route geometry is unavailable.' end
     st.cpS = {}
     for i, cp in ipairs(st.cps) do st.cpS[i] = trackMod.progress(st.track, cp) end
+    -- 2-by-X starting grid with player always last: slot 1 starts head-to-head beside the player,
+    -- slot 2 ahead of player, slot 3 ahead of slot 1, etc.
     local slot = (spec and spec.slot) or 1
     local pos = playerVeh:getPosition()
-    local at = vec3(pos.x + dx * M.SPAWN_AHEAD_M * slot, pos.y + dy * M.SPAWN_AHEAD_M * slot, pos.z + 0.3)
+    local rx, ry = dy, -dx -- rightward unit normal
+    local p0 = trackMod.pointAt(st.track, s)
+    local cx0, cy0 = a.toGame(p0.lat, p0.lon, 0)
+    local playerLat = cx0 and ((pos.x - cx0) * rx + (pos.y - cy0) * ry) or 0
+    local playerCol = math.max(-1.5, math.min(1.5, playerLat))
+    local otherSide = playerCol >= 0 and -1 or 1
+    local row = math.floor(slot / 2)
+    local latOff = (slot % 2 == 1) and (otherSide * M.SPAWN_LAT_M) or 0
+    local colLat = playerCol + latOff
+    local ax, ay = pos.x + rx * latOff + dx * (row * M.SPAWN_AHEAD_M), pos.y + ry * latOff + dy * (row * M.SPAWN_AHEAD_M)
+    local az = pathMod.groundZ(a, ax, ay, pos.z)
+    local at = vec3(ax, ay, az + 0.3)
     local sdx, sdy = dx, dy
-    if slot > 1 then
-      local gridS = math.min(st.track.total, s + M.SPAWN_AHEAD_M * slot)
+    if row >= 1 then
+      local gridS = math.min(st.track.total, s + row * M.SPAWN_AHEAD_M)
       local pt = trackMod.pointAt(st.track, gridS)
       local gx, gy = a.toGame(pt.lat, pt.lon, 0)
       local gdx, gdy = trackMod.direction(a, st.track, gridS)
       if gx and gdx then
-        local gz = pathMod.groundZ(a, gx, gy, pos.z)
-        at = vec3(gx, gy, gz + 0.5)
+        local grx, gry = gdy, -gdx
+        local sx, sy = gx + grx * colLat, gy + gry * colLat
+        local gz = pathMod.groundZ(a, sx, sy, pos.z)
+        at = vec3(sx, sy, gz + 0.5)
         sdx, sdy = gdx, gdy
       end
     end
@@ -331,47 +362,57 @@ function M.new()
       end
       st.driveTimer = M.DRIVE_INTERVAL_S
     end
+    local slotOff = ((st.ext.packSlot or 1) - 1) * M.PACK_STAGGER_M
     if st.holding then
       st.stuckT, st.flipT = 0, 0
     else
       local rivalOnTerrain = st.owned and pathMod.onTerrain(a, pos.x, pos.y)
-      local offBehind = st.owned and st.gap < 0 and (rivalOnTerrain == false or st.gap < -M.MAX_BEHIND_M)
+      local offBehind = st.owned and st.gap < 0 and (rivalOnTerrain == false or st.gap < -(M.MAX_BEHIND_M + slotOff))
       local crashed = recoveryMod.stuckOrFlipped(M, st, obj, dtSim)
       if crashed then st.crashes = st.crashes + 1 end
       if offBehind or crashed then
         local okRespawn = false
+        local repoS = math.max(0, playerS - (M.RESPAWN_BEHIND_M + slotOff))
         if not st.owned then
-          okRespawn = recoveryMod.respawn(M, trackMod, cmdMod, st, a, obj, math.max(0, s - 15), 0, runTime, false)
+          okRespawn = recoveryMod.respawn(M, trackMod, cmdMod, st, a, obj, math.max(0, s - 15), 0, runTime, false, false)
         elseif crashed and not offBehind and st.gap >= 20 then
-          okRespawn = recoveryMod.respawn(M, trackMod, cmdMod, st, a, obj, math.max(0, s), 0, runTime, false)
+          okRespawn = recoveryMod.respawn(M, trackMod, cmdMod, st, a, obj, math.max(0, s), 0, runTime, false, false)
           if not okRespawn then
-            okRespawn = recoveryMod.respawn(M, trackMod, cmdMod, st, a, obj, math.max(0, playerS - M.RESPAWN_BEHIND_M), playerPose.speed, runTime, true)
+            okRespawn = recoveryMod.respawn(M, trackMod, cmdMod, st, a, obj, repoS, playerPose.speed, runTime, true, false)
           end
         else
-          okRespawn = recoveryMod.respawn(M, trackMod, cmdMod, st, a, obj, math.max(0, playerS - M.RESPAWN_BEHIND_M), playerPose.speed, runTime, true)
+          okRespawn = recoveryMod.respawn(M, trackMod, cmdMod, st, a, obj, repoS, playerPose.speed, runTime, true, offBehind and not crashed)
         end
         if not okRespawn then st.stuckT, st.flipT = 0, 0 end
         return true
       end
     end
-    local cap = nil
+    local cap, paceScale = nil, 1.0
     if st.owned then
+      local nearFinish = st.track and s and (st.track.total - s) < M.FINISH_EXEMPT_M
       local holdProbe = nil
       if st.gap > 0 then holdProbe = pathMod.terrainAt(trackMod, st.track, a, math.min(st.track.total, s + M.EDGE_HOLD_M)) end
       if st.holding then
         local resumeProbe = nil
         if st.gap > 0 then resumeProbe = pathMod.terrainAt(trackMod, st.track, a, math.min(st.track.total, s + M.EDGE_RESUME_M)) end
-        if (resumeProbe == false) or st.gap > M.RESUME_AHEAD_M then
+        if (resumeProbe == false) or ((not nearFinish) and st.gap > M.RESUME_AHEAD_M + slotOff) then
+          recoveryMod.tickHold(M, st, cmdMod, obj, stepReal)
           return true
         end
         st.holding = false
         st.grace = M.GRACE_S
         st.driveTimer = M.DRIVE_INTERVAL_S
-      elseif (holdProbe == false) or (st.gap > M.HOLD_AHEAD_M) then
+      elseif (holdProbe == false) or ((not nearFinish) and st.gap > M.HOLD_AHEAD_M + slotOff) then
         recoveryMod.hold(st, cmdMod, obj)
         return true
       end
-      cap = trackMod.paceSpeed(M, st.gap, playerPose.speed)
+      if not nearFinish then
+        if st.customDriver then
+          paceScale = trackMod.paceScale(M, st.gap, st.ext.packSlot, nearFinish)
+        else
+          cap = trackMod.paceSpeed(M, st.gap, playerPose.speed, st.ext.packSlot)
+        end
+      end
     end
     local effectiveNearby = nearby
     if not effectiveNearby and st.owned and playerPose and playerPose.lat and playerPose.lon then
@@ -382,14 +423,14 @@ function M.new()
     if st.driveTimer >= M.DRIVE_INTERVAL_S then
       st.driveTimer = 0
       st.speedTimer = 0
-      steerMod.steer(M, trackMod, cmdMod, pathMod, st, a, obj, s, pos, rivalSpeed, cap, playerPose and playerPose.speed or rivalSpeed)
-      cmdMod.applySpeed(M, st, obj, cap)
+      steerMod.steer(M, trackMod, cmdMod, pathMod, st, a, obj, s, pos, rivalSpeed, cap, playerPose and playerPose.speed or rivalSpeed, paceScale)
+      cmdMod.applySpeed(M, st, obj, cap, paceScale)
       cmdMod.applyAggression(M, trackMod, st, obj, s, rivalSpeed)
       cmdMod.applyAwareness(M, trackMod, st, obj, s, rivalSpeed, here, effectiveNearby)
       cmdMod.applyCustomObstacles(st, a, obj, effectiveNearby)
     elseif st.speedTimer >= M.SPEED_INTERVAL_S then
       st.speedTimer = 0
-      cmdMod.applySpeed(M, st, obj, cap)
+      cmdMod.applySpeed(M, st, obj, cap, paceScale)
       cmdMod.applyAggression(M, trackMod, st, obj, s, rivalSpeed)
       cmdMod.applyAwareness(M, trackMod, st, obj, s, rivalSpeed, here, effectiveNearby)
       cmdMod.applyCustomObstacles(st, a, obj, effectiveNearby)
@@ -408,7 +449,7 @@ function M.new()
     st.state, st.driveTimer, st.speedTimer, st.respawnWait, st.prev, st.grace = 'racing', startTimer, 0, 0, nil, M.GRACE_S
     st.planEnd, st.lastChain, st.lastRawIds, st.lastTail = nil, nil, nil, nil
     st.rlCommitted, st.rlCommittedEndS, st.rlForceStart = nil, nil, false
-    st.lastSpeedCap, st.lastSentAgg, st.lastSentAware, st.launchRevved = nil, nil, nil, false
+    st.lastSpeedCap, st.lastPaceScale, st.lastSentAgg, st.lastSentAware, st.launchRevved = nil, nil, nil, nil, false
     st.ext.pendingLineLaunch = nil
     st.logging = M.DEBUG_LOG
     if st.logging and log then

@@ -10,7 +10,7 @@ function M.attach(self, cfg, trackMod, cmdMod, st)
     st.lastSentAgg = nil
     local obj = cmdMod.object(st.id)
     if obj and st.state == 'racing' and not st.holding then
-      local target = st.customDriver and cmdMod.customSkill(st)
+      local target = st.customDriver and cmdMod.customSkill(st, cfg, trackMod, st.lastS)
         or (st.rubberBand and cmdMod.effectiveAggression(cfg, st)
         or trackMod.scheduledAggression(cfg, cmdMod.effectiveAggression(cfg, st), trackMod.curvatureAhead(st.track, st.lastS, st.lastSpeed), st.aggStraightBonus))
       st.lastSentAgg = target

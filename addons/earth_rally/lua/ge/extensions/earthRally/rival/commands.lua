@@ -71,14 +71,19 @@ function M.effectiveAggression(cfg, st)
 end
 
 -- Custom AI difficulty skill in [0.60, 1.00]: spreads multi-rival packs downward from the
--- chosen difficulty so fast rivals never bunch at the 1.0 ceiling.
-function M.customSkill(st)
+-- chosen difficulty and applies always-on proximity rubberband modulation for owned rivals.
+function M.customSkill(st, cfg, trackMod, s)
   local base = math.max(M.CUSTOM_SKILL_MIN, math.min(M.CUSTOM_SKILL_MAX, st.aggression))
   local spread = 0
   if (st.ext.packSize or 1) > 1 and (st.ext.packSlot or 1) > 1 then
     spread = -((st.ext.packSlot - 1) * (0.12 / (st.ext.packSize - 1)))
   end
-  return math.max(M.CUSTOM_SKILL_MIN, math.min(M.CUSTOM_SKILL_MAX, base + spread))
+  local skill = math.max(M.CUSTOM_SKILL_MIN, math.min(M.CUSTOM_SKILL_MAX, base + spread))
+  if st.owned and cfg and trackMod and st.gap ~= nil then
+    local nearFinish = st.track and s and (st.track.total - s) < (cfg.FINISH_EXEMPT_M or 200)
+    skill = trackMod.rubberBandSkill(cfg, skill, st.gap, st.ext.packSlot, nearFinish)
+  end
+  return skill
 end
 
 function M.paramsSnippet(st)
@@ -113,21 +118,30 @@ function M.customDriverCmd(enable)
     .. "if extensions and extensions.unload then extensions.unload('earthRallyDriver') end"
 end
 
-function M.applySpeed(cfg, st, obj, cap)
+function M.applySpeed(cfg, st, obj, cap, paceScale)
+  if st.customDriver then
+    local ps = paceScale or 1.0
+    local psChanged = (st.lastPaceScale == nil and ps < 0.995)
+      or (st.lastPaceScale ~= nil and math.abs(ps - st.lastPaceScale) >= 0.02)
+    local capChanged = (cap == nil) ~= (st.lastSpeedCap == nil)
+      or (cap and st.lastSpeedCap and math.abs(cap - st.lastSpeedCap) >= 0.5)
+    if not (psChanged or capChanged) then return end
+    st.lastPaceScale = ps < 0.995 and ps or nil
+    st.lastSpeedCap = cap
+    M.command(obj, string.format('if earthRallyDriver then earthRallyDriver.setParams({paceScale=%.3f, speedCap=%.2f}) end',
+      ps, cap or cfg.UNLIMITED_SPEED))
+    return
+  end
   local changed = (cap == nil) ~= (st.lastSpeedCap == nil)
     or (cap and st.lastSpeedCap and math.abs(cap - st.lastSpeedCap) >= 0.5)
   if not changed then return end
   st.lastSpeedCap = cap
-  if st.customDriver then
-    M.command(obj, string.format('if earthRallyDriver then earthRallyDriver.setParams({speedCap=%.2f}) end', cap or cfg.UNLIMITED_SPEED))
-  else
-    M.command(obj, M.speedSnippet(cfg, cap))
-  end
+  M.command(obj, M.speedSnippet(cfg, cap))
 end
 
 function M.applyAggression(cfg, trackMod, st, obj, s, speed)
-  if st.rubberBand then return end
-  local target = st.customDriver and M.customSkill(st)
+  if st.rubberBand and not st.customDriver then return end
+  local target = st.customDriver and M.customSkill(st, cfg, trackMod, s)
     or trackMod.scheduledAggression(cfg, M.effectiveAggression(cfg, st), trackMod.curvatureAhead(st.track, s, speed), st.aggStraightBonus)
   if st.lastSentAgg and math.abs(target - st.lastSentAgg) < 0.02 then return end
   st.lastSentAgg = target
@@ -188,15 +202,15 @@ function M.packRacingLinePts(list)
   return table.concat(flat, ',')
 end
 
-function M.buildCustomDriverCommand(cfg, st, flat, skill, cap, launchCmd, tailK)
+function M.buildCustomDriverCommand(cfg, st, flat, skill, cap, launchCmd, tailK, paceScale)
   return string.format(
     "if not earthRallyDriver and extensions and extensions.load then extensions.load('earthRallyDriver') end; "
       .. "if earthRallyDriver then "
-      .. "earthRallyDriver.setParams({aggression=%.2f, speedCap=%.2f, avoidCars=%s, debugDraw='%s'}); "
+      .. "earthRallyDriver.setParams({aggression=%.2f, speedCap=%.2f, paceScale=%.3f, avoidCars=%s, debugDraw='%s'}); "
       .. "earthRallyDriver.setTelemetry(%s); "
       .. "earthRallyDriver.setPath({%s}, %.5f); "
       .. "earthRallyDriver.setActive(true)%s end",
-    skill, cap or cfg.UNLIMITED_SPEED, st.avoidCars and 'true' or 'false', st.debugDraw,
+    skill, cap or cfg.UNLIMITED_SPEED, paceScale or 1.0, st.avoidCars and 'true' or 'false', st.debugDraw,
     st.ext.telemetryActive and 'true' or 'false', table.concat(flat, ','), tailK or 0, launchCmd)
 end
 

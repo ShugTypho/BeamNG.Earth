@@ -21,10 +21,12 @@ local rival = require('earthRally/rival')
 -- 1. Public API & exact tuning constants surface
 local expectedConstants = {
   CHAIN_STEP_M = 25, CHAIN_COUNT = 16, CHAIN_SPAN_M = 450, REPLAN_BELOW_M = 200,
-  PACE_START_M = 300, PACE_FULL_M = 360, PACE_MAX_SPEED = 50, PACE_MIN_SPEED = 8,
-  HOLD_AHEAD_M = 400, RESUME_AHEAD_M = 380, EDGE_HOLD_M = 90, EDGE_RESUME_M = 120,
-  MAX_BEHIND_M = 350, RESPAWN_BEHIND_M = 30, RESPAWN_MAX_SPEED = 25, RESPAWN_SPEED_SCALE = 0.85,
-  SPAWN_AHEAD_M = 8, SETTLE_S = 1, RESPAWN_SETTLE_S = 0.5, DRIVE_INTERVAL_S = 1,
+  PACE_START_M = 80, PACE_FULL_M = 135, PACE_MAX_SPEED = 50, PACE_MIN_SPEED = 3, PACE_MIN_SCALE = 0.72,
+  HOLD_AHEAD_M = 200, RESUME_AHEAD_M = 185, EDGE_HOLD_M = 90, EDGE_RESUME_M = 120,
+  MAX_BEHIND_M = 150, RESPAWN_BEHIND_M = 90, RESPAWN_MAX_SPEED = 25, RESPAWN_SPEED_SCALE = 0.25,
+  REPOSITION_SPEED_SCALE = 0.80, FINISH_EXEMPT_M = 200, RB_AHEAD_DROP = 0.18,
+  RB_BEHIND_START_M = 50, RB_BEHIND_FULL_M = 130, PACK_STAGGER_M = 12,
+  SPAWN_AHEAD_M = 8, SPAWN_LAT_M = 3.0, SETTLE_S = 1, RESPAWN_SETTLE_S = 0.5, DRIVE_INTERVAL_S = 1,
   SPEED_INTERVAL_S = 0.2, ROAD_REACH_M = 20, MIN_ROAD_DRIVABILITY = 0.5, NODE_REACH_M = 40,
   NODE_MIN_AHEAD_M = 15, UNLIMITED_SPEED = 200, TAIL_GRIP = 7.0, TAIL_SPEED_MIN = 12,
   TAIL_SPEED_MAX = 65, AGGRESSION = 1.0, AGGRESSION_MIN = 0.3, AGGRESSION_MAX = 2.0,
@@ -393,17 +395,63 @@ do
   rst.up = v3(0, 0, 1)
   local beforeSettle = #rst.cmds
   r.update(api, 0.6, 0.6, { lat = 200 / M_PER_DEG, lon = 0, speed = 15 }, 8.6)
-  local launchCmd = findCmd(rst.cmds, 'earthRallyDriver.launchAtTargetSpeed(0.85)', beforeSettle + 1)
-  check(launchCmd ~= nil, 'customDriver leading respawn queues uncapped launchAtTargetSpeed(0.85)')
+  local launchCmd = findCmd(rst.cmds, 'earthRallyDriver.launchAtTargetSpeed(0.25)', beforeSettle + 1)
+  check(launchCmd ~= nil, 'customDriver leading crash respawn queues conservative launchAtTargetSpeed(0.25)')
 
-  -- Now fall far behind player -> behind-player reset with maxSpeed cap = max(12, 15 + 5) = 20.00
+  -- Now fall far behind player -> clean behind-bubble reposition rolls in at REPOSITION_SPEED_SCALE (0.80) capped at player speed (15.00)
   rst.pos = v3(0, 0, 0)
   r.update(api, 0.1, 0.1, { lat = 500 / M_PER_DEG, lon = 0, speed = 15 }, 9.0)
   local beforeSettle2 = #rst.cmds
   r.update(api, 0.6, 0.6, { lat = 500 / M_PER_DEG, lon = 0, speed = 15 }, 9.6)
-  local cappedCmd = findCmd(rst.cmds, 'earthRallyDriver.launchAtTargetSpeed(0.85, 20.00)', beforeSettle2 + 1)
-  check(cappedCmd ~= nil, 'customDriver behind-player respawn queues capped launchAtTargetSpeed(0.85, 20.00)')
+  local cappedCmd = findCmd(rst.cmds, 'earthRallyDriver.launchAtTargetSpeed(0.80, 15.00)', beforeSettle2 + 1)
+  check(cappedCmd ~= nil, 'customDriver behind-bubble reposition queues rolling launchAtTargetSpeed(0.80, 15.00)')
+
+  -- Proximity rubberband live aggression + proportional paceScale modulation for Custom AI:
+  r.setAggression(0.80)
+  rst.pos = v3(0, 335, 0) -- +135 m ahead of player at 200 m -> skill eases to 0.62, paceScale drops to 0.720, speedCap stays unlimited
+  local beforeAhead = #rst.cmds
+  r.update(api, 0.25, 0.25, { lat = 200 / M_PER_DEG, lon = 0, speed = 25 }, 10.0)
+  check(findCmd(rst.cmds, 'aggression=0.62', beforeAhead + 1) ~= nil, 'customDriver eases aggression down to 0.62 when 135 m ahead')
+  check(findCmd(rst.cmds, 'paceScale=0.720, speedCap=200.00', beforeAhead + 1) ~= nil,
+    'customDriver scales planned speed via paceScale=0.720 instead of flat playerSpeed cap')
+  rst.pos = v3(0, 70, 0) -- -130 m behind player at 200 m
+  local beforeBehind = #rst.cmds
+  r.update(api, 0.25, 0.25, { lat = 200 / M_PER_DEG, lon = 0, speed = 25 }, 10.3)
+  check(findCmd(rst.cmds, 'aggression=1.00', beforeBehind + 1) ~= nil, 'customDriver boosts aggression up to 1.00 when 130 m behind')
+  check(findCmd(rst.cmds, 'paceScale=1.000', beforeBehind + 1) ~= nil, 'customDriver restores paceScale=1.000 when behind player')
+  rst.pos = v3(0, 950, 0) -- 162 m from finish (< FINISH_EXEMPT_M=200), +170 m ahead of player at 780 m -> exempt from hold & ease-off
+  local beforeFin = #rst.cmds
+  r.update(api, 0.25, 0.25, { lat = 780 / M_PER_DEG, lon = 0, speed = 25 }, 10.6)
+  check(not r.status().holding and r.status().speedCap == nil and findCmd(rst.cmds, 'aggression=0.80', beforeFin + 1) ~= nil,
+    'customDriver is exempt from ahead hold, speedCap, and skill ease-off within 200 m of finish')
+
+  -- Ahead hold (> HOLD_AHEAD_M=200, not near finish) keeps Custom AI steering on-road with speedCap=0.00 (no setActive(false) / ai.setMode('stop')),
+  -- and restores speedCap=200.00 quickly on resume (<= RESUME_AHEAD_M=185).
+  rst.pos = v3(0, 410, 0) -- +210 m ahead of player at 200 m
+  local beforeHold = #rst.cmds
+  r.update(api, 0.25, 0.25, { lat = 200 / M_PER_DEG, lon = 0, speed = 25 }, 11.0)
+  check(r.status().holding and findCmd(rst.cmds, 'speedCap=0.00', beforeHold + 1) ~= nil
+    and findCmd(rst.cmds, 'setActive(false)', beforeHold + 1) == nil,
+    'customDriver ahead hold brakes on-road via speedCap=0.00 without disabling steering')
+  local beforeResume = #rst.cmds
+  r.update(api, 0.25, 0.25, { lat = 230 / M_PER_DEG, lon = 0, speed = 25 }, 11.3) -- gap=180 <= RESUME_AHEAD_M=185
+  check(not r.status().holding and findCmd(rst.cmds, 'speedCap=200.00', beforeResume + 1) ~= nil,
+    'customDriver resume from ahead hold restores speedCap=200.00')
   r.despawn()
+
+  -- 2-by-X starting grid with player always last: slot 1 head-to-head left, slot 2 ahead of player, slot 3 ahead of slot 1, slot 4 row 2.
+  local gridPos = {}
+  _G.core_vehicles = { spawnNewVehicle = function(_, opts) gridPos[#gridPos + 1] = opts.pos; return rivalVeh end }
+  local pGrid = makeVeh(11, 200, { speed = 0 })
+  for slot = 1, 4 do
+    local rg = rival.new()
+    rg.spawn(api, pGrid, stage, trk, { lat = 200 / M_PER_DEG, lon = 0 }, { slot = slot, packSize = 4 })
+    rg.despawn()
+  end
+  check(math.abs(gridPos[1].y - 200) < 0.5 and math.abs(gridPos[1].x + 3.0) < 0.2, 'grid slot 1 spawns head-to-head beside player (row 0, left)')
+  check(math.abs(gridPos[2].y - 208) < 0.5 and math.abs(gridPos[2].x) < 0.2, 'grid slot 2 spawns in row 1 ahead of player')
+  check(math.abs(gridPos[3].y - 208) < 0.5 and math.abs(gridPos[3].x + 3.0) < 0.2, 'grid slot 3 spawns in row 1 beside slot 2')
+  check(math.abs(gridPos[4].y - 216) < 0.5 and math.abs(gridPos[4].x) < 0.2, 'grid slot 4 spawns in row 2 ahead of slot 2')
 end
 
 -- 8. copySettingsFrom & setParam re-enabling aiParams

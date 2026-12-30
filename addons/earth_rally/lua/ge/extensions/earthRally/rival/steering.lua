@@ -49,7 +49,7 @@ local function vehicleWidth(obj)
   return carW
 end
 
-local function solveAndSendCustomDriver(cfg, cmdMod, pathMod, st, a, obj, nodes, rlIds, src, s, pos, speed, cap, tailK)
+local function solveAndSendCustomDriver(cfg, cmdMod, pathMod, st, a, obj, nodes, rlIds, src, s, pos, speed, cap, tailK, paceScale)
   local carW = vehicleWidth(obj)
   local pinStart = nil
   local dirVec = obj.getDirectionVector and obj:getDirectionVector()
@@ -64,7 +64,7 @@ local function solveAndSendCustomDriver(cfg, cmdMod, pathMod, st, a, obj, nodes,
       }
     end
   end
-  local skill = cmdMod.customSkill(st)
+  local skill = cmdMod.customSkill(st, cfg, trackMod, s)
   local qssLat = 9.81 * cmdMod.CUSTOM_BASE_GRIP * skill
   local tCap = cmdMod.CUSTOM_THROTTLE_MIN + (1.0 - cmdMod.CUSTOM_THROTTLE_MIN) * ((skill - cmdMod.CUSTOM_SKILL_MIN) / (cmdMod.CUSTOM_SKILL_MAX - cmdMod.CUSTOM_SKILL_MIN))
   local rl = (src ~= 'sample' and #rlIds >= 2) and raceline.solve(rlIds, nodes, pos, {
@@ -113,7 +113,7 @@ local function solveAndSendCustomDriver(cfg, cmdMod, pathMod, st, a, obj, nodes,
       launchCmd = string.format('; earthRallyDriver.launchAtTargetSpeed(%.2f)', lp.scale or cfg.RESPAWN_SPEED_SCALE)
     end
   end
-  cmdMod.command(obj, cmdMod.buildCustomDriverCommand(cfg, st, flat, skill, cap, launchCmd, tailK))
+  cmdMod.command(obj, cmdMod.buildCustomDriverCommand(cfg, st, flat, skill, cap, launchCmd, tailK, paceScale))
   st.rlCommitted, st.rlCommittedEndS, st.rlForceStart = nil, nil, false
   st.ext.lastReplanS = s
   if st.ext.telemetryActive and a.toGeo then
@@ -243,7 +243,7 @@ end
 -- Send the AI a chain of road nodes along the route, so it plans a whole stretch instead of one target.
 -- Prefers BeamNG's map.getPath (Dijkstra on the main road, immune to dead-end turnouts), falls back to
 -- connected edge walking and then route sampling when the rival is off the graph.
-function M.steer(cfg, trackMod, cmdMod, pathMod, st, a, obj, s, pos, speed, cap, playerSpeed)
+function M.steer(cfg, trackMod, cmdMod, pathMod, st, a, obj, s, pos, speed, cap, playerSpeed, paceScale)
   local needReplan, stalled = shouldReplan(cfg, trackMod, st, obj, s, speed)
   local src, nodeCount = 'keep', 0
   local rlAppendPts, rlDoRestart = nil, false
@@ -299,7 +299,7 @@ function M.steer(cfg, trackMod, cmdMod, pathMod, st, a, obj, s, pos, speed, cap,
       if st.customDriver then
         if needReplan then
           local tailK = trackMod.tailCurvature(st.track, endS)
-          solveAndSendCustomDriver(cfg, cmdMod, pathMod, st, a, obj, nodes, rlIds, src, s, pos, speed, cap, tailK)
+          solveAndSendCustomDriver(cfg, cmdMod, pathMod, st, a, obj, nodes, rlIds, src, s, pos, speed, cap, tailK, paceScale)
         end
       elseif st.racingLine and src ~= 'sample' and #rlIds >= 2 then
         rlAppendPts, rlDoRestart = updateStockRacingLine(cfg, trackMod, pathMod, st, a, obj, nodes, rlIds, s, pos, speed, endS)

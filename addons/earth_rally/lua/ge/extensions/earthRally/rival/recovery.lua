@@ -1,19 +1,31 @@
 local M = {}
 
 function M.hold(st, cmdMod, obj)
-  st.holding, st.planEnd, st.lastChain, st.lastRawIds, st.lastTail = true, nil, nil, nil, nil
-  st.rlCommitted, st.rlCommittedEndS, st.rlForceStart, st.lastSpeedCap = nil, nil, false, nil
+  st.holding = true
   st.ext.pendingLineLaunch = nil
   if st.customDriver then
-    cmdMod.command(obj, "if earthRallyDriver then earthRallyDriver.setActive(false) end; ai.setMode('stop')")
+    -- Keep earthRallyDriver active so the car stays on the road while braking smoothly to a stop.
+    st.lastSpeedCap = 0
+    cmdMod.command(obj, 'if earthRallyDriver then earthRallyDriver.setParams({speedCap=0.00}); earthRallyDriver.heartbeat() end')
   else
+    st.planEnd, st.lastChain, st.lastRawIds, st.lastTail = nil, nil, nil, nil
+    st.rlCommitted, st.rlCommittedEndS, st.rlForceStart, st.lastSpeedCap = nil, nil, false, nil
     cmdMod.command(obj, "ai.setMode('stop')")
+  end
+end
+
+function M.tickHold(cfg, st, cmdMod, obj, stepReal)
+  if not st.customDriver then return end
+  st.driveTimer = st.driveTimer + stepReal
+  if st.driveTimer >= cfg.DRIVE_INTERVAL_S then
+    st.driveTimer = 0
+    cmdMod.command(obj, 'if earthRallyDriver then earthRallyDriver.heartbeat() end')
   end
 end
 
 -- Put the vehicle back on the route at targetS, upright and moving at launchSpeed, with skipped
 -- checkpoints counted as passed. Used when far behind, stuck or flipped. Returns true on success.
-function M.respawn(cfg, trackMod, cmdMod, st, a, obj, targetS, speed, runTime, behindPlayer)
+function M.respawn(cfg, trackMod, cmdMod, st, a, obj, targetS, speed, runTime, behindPlayer, isReposition)
   local s = math.max(0, math.min(st.track.total, targetS))
   local pt = trackMod.pointAt(st.track, s)
   local x, y = a.toGame(pt.lat, pt.lon, 0)
@@ -28,13 +40,13 @@ function M.respawn(cfg, trackMod, cmdMod, st, a, obj, targetS, speed, runTime, b
     quatFromDir(vec3(dx, dy, 0), vec3(0, 0, 1)), nil, nil, false, nil, true)
   if not ok then return false end
   -- Launch once the reset has settled, alongside the first steer command.
-  -- Custom AI launches at the racing line's requested speed at the reset point (capped near a slower player when behind).
-  -- Stock AI falls back to the fixed-cap velocity kick.
+  -- Clean behind-bubble reposition rolls in at pace; crash recovery uses the conservative RESPAWN_SPEED_SCALE.
   if st.customDriver then
     st.kick = nil
+    local scale = isReposition and (cfg.REPOSITION_SPEED_SCALE or 0.80) or cfg.RESPAWN_SPEED_SCALE
     st.ext.pendingLineLaunch = {
-      scale = cfg.RESPAWN_SPEED_SCALE,
-      maxSpeed = behindPlayer and math.max(12, (tonumber(speed) or 0) + 5) or nil,
+      scale = scale,
+      maxSpeed = behindPlayer and math.max(12, (tonumber(speed) or 0) + (isReposition and 0 or 5)) or nil,
     }
   else
     local launchV = st.owned and math.min(cfg.RESPAWN_MAX_SPEED, math.max(0, tonumber(speed) or 0)) or 0

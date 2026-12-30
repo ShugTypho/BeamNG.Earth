@@ -19,11 +19,25 @@ local pt = rival.pointAt(track, .005 * M_PER_DEG)
 T.check(math.abs(pt.lat - .005) < 1e-6 and math.abs(pt.lon) < 1e-9, 'pointAt interpolates')
 T.check(rival.pointAt(track, 1e9).lon == .01, 'pointAt clamps to the end')
 
-T.check(rival.paceSpeed(280, 30) == nil, 'no speed cap below pace threshold')
-local midCap = rival.paceSpeed(330, 30)
+T.check(rival.paceSpeed(70, 30) == nil, 'no speed cap below pace threshold')
+local midCap = rival.paceSpeed(110, 30)
 T.check(midCap and midCap > 25.5 and midCap < 50, 'speed cap tapers between pace start and full')
-T.check(math.abs(rival.paceSpeed(360, 30) - 25.5) < 1e-6, 'speed cap matches 85% of player speed at full pace')
-T.check(rival.paceSpeed(380, 0) == rival.PACE_MIN_SPEED, 'speed cap respects minimum rolling speed')
+T.check(math.abs(rival.paceSpeed(135, 30) - 25.5) < 1e-6, 'speed cap matches 85% of player speed at full pace')
+T.check(rival.paceSpeed(150, 0) == rival.PACE_MIN_SPEED, 'speed cap respects minimum rolling speed')
+T.check(rival.paceSpeed(90, 30, 2) == nil, 'pack slot 2 staggers paceSpeed start threshold')
+T.check(math.abs(rival.paceScale(70) - 1.0) < 1e-6, 'paceScale is 1.0 below pace threshold')
+local midScale = rival.paceScale(107.5)
+T.check(midScale > rival.PACE_MIN_SCALE and midScale < 1.0, 'paceScale tapers smoothly between pace start and full')
+T.check(math.abs(rival.paceScale(135) - rival.PACE_MIN_SCALE) < 1e-6, 'paceScale reaches PACE_MIN_SCALE at full pace')
+T.check(math.abs(rival.paceScale(135, 1, true) - 1.0) < 1e-6, 'paceScale is 1.0 near finish')
+T.check(math.abs(rival.paceScale(90, 2) - 1.0) < 1e-6, 'pack slot 2 staggers paceScale start threshold')
+T.check(math.abs(rival.rubberBandSkill(0.80, 40) - 0.80) < 1e-6, 'rubberBandSkill leaves wheel-to-wheel deadzone untouched')
+T.check(math.abs(rival.rubberBandSkill(0.80, -30) - 0.80) < 1e-6, 'rubberBandSkill leaves close behind deadzone untouched')
+T.check(rival.rubberBandSkill(0.90, 135) < 0.75, 'rubberBandSkill eases skill down when ahead of player')
+T.check(math.abs(rival.rubberBandSkill(0.65, 135) - 0.60) < 1e-6, 'rubberBandSkill floors ahead ease-off at 0.60')
+T.check(math.abs(rival.rubberBandSkill(0.90, 135, 1, true) - 0.90) < 1e-6, 'rubberBandSkill exempts near-finish rival from ahead ease-off')
+T.check(rival.rubberBandSkill(0.75, -90) > 0.85 and rival.rubberBandSkill(0.75, -90) < 1.0, 'rubberBandSkill boosts skill smoothly when behind player')
+T.check(math.abs(rival.rubberBandSkill(0.75, -135) - 1.0) < 1e-6, 'rubberBandSkill reaches 1.00 at full behind catch-up')
 T.check(rival.tailSpeed(track, 500) == rival.TAIL_SPEED_MAX, 'straight tail uses max exit speed')
 T.check(rival.tailSpeed(track, .01 * M_PER_DEG) < 20, 'sharp 90-degree corner tail clamps exit speed')
 T.check(rival.SPEED_PROFILE == 'ForwBack', 'default speed profile mode is ForwBack')
@@ -118,7 +132,8 @@ T.check(rally.status().state == 'ready' and rally.status().race == nil, 'normal 
 T.check(rally.race(), 'race starts at the stage start')
 T.check(spawned.model == 'sunburst' and spawned.options.config == 'cfg' and spawned.options.autoEnterVehicle == false,
   'rival is the player\'s car and does not take control')
-T.check(spawned.options.pos.y > 7 and spawned.options.pos.y < 9, 'rival spawns just ahead of the player on the route')
+T.check(math.abs(spawned.options.pos.y) < 1 and math.abs(spawned.options.pos.x) > 2.5,
+  'single rival spawns head-to-head beside the player on the starting grid')
 T.check(rally.status().race.active and rally.status().state == 'countdown', 'race counts down')
 rally.onUpdate(0.2, 3)
 T.check(rally.status().countdown == 3, 'countdown waits until the rival is placed')
@@ -129,10 +144,13 @@ rally.onUpdate(3, 3)
 T.check(rally.status().state == 'running' and actions[#actions][1] == 'rival' and actions[#actions][3] == false
   and actions[#actions - 1][1] == 'player' and actions[#actions - 1][3] == false, 'both cars are released at go')
 
+pos.lat = 40 / M_PER_DEG
 rivalPos = mapVec(0, 100, 0)
+local queriesBeforeChain = queries
 rally.onUpdate(1, 1)
 local steerCmd = commands[#commands - 2]
-T.check(steerCmd and steerCmd:find('driveUsingPath', 1, true) and steerCmd:find('"N2","N3"', 1, true),
+local n2, n3 = 'N' .. (queriesBeforeChain + 2), 'N' .. (queriesBeforeChain + 3)
+T.check(steerCmd and steerCmd:find('driveUsingPath', 1, true) and steerCmd:find('"' .. n2 .. '","' .. n3 .. '"', 1, true),
   'rival is sent a chain of road nodes ahead')
 T.check(steerCmd and steerCmd:find("avoidCars='on'", 1, true), 'rival defaults to avoidCars on')
 T.check(steerCmd and steerCmd:find('wpSpeeds={[wp[#wp]]=65.0}', 1, true) and steerCmd:find('ai.setRacing(true)', 1, true),
@@ -144,16 +162,17 @@ T.check(steerCmd and steerCmd:find('turnForceCoef=2.20', 1, true)
   and steerCmd:find("setSpeedProfileMode('ForwBack')", 1, true),
   'racing-line AI skill params and ForwBack speed profile are active by default')
 T.check(steerCmd and steerCmd:find('elseif true or', 1, true), 'initial steer forces path start')
-T.check(rival.CHAIN_COUNT == 16 and queries == 17 and math.abs(map.nodes.N17.pos.y - (100 + 16 * rival.CHAIN_STEP_M)) < 2,
+T.check(rival.CHAIN_COUNT == 16 and (queries - queriesBeforeChain) == 17 and math.abs(map.nodes['N' .. queries].pos.y - (100 + 16 * rival.CHAIN_STEP_M)) < 2,
   'the chain spans the route ahead')
 local prevQueries = queries
 rivalPos = mapVec(0, 120, 0)
 rally.onUpdate(1, 1)
 T.check(queries == prevQueries, 'the chain is not re-queried while it is long enough')
 T.check(commands[#commands]:find('elseif false or', 1, true), 'heartbeat checks AI mode without forcing a restart')
-rivalPos = mapVec(0, 100, 0)
+pos.lat = 0
+rivalPos = mapVec(0, 50, 0)
 rally.onUpdate(1, 1)
-T.check(math.abs(rally.status().race.gap - 100) < 1, 'gap is measured along the route')
+T.check(math.abs(rally.status().race.gap - 50) < 1, 'gap is measured along the route')
 
 rally.onBeamNGEarthContentChanged({ kinds = { graph = true } })
 rally.onUpdate(1, 1)
@@ -174,7 +193,7 @@ rally.onUpdate(1, 1)
 T.check(queries > queriesBeforeStale and commands[#commands]:find('elseif true or', 1, true),
   'navgraph reload invalidates the chain and replans when its tail node disappears')
 
-rivalPos = mapVec(0, 340, 0)
+rivalPos = mapVec(0, 115, 0)
 pos.speed = 25
 rally.onUpdate(0.5, 0.5)
 T.check(not rally.status().race.holding and rally.status().race.speedCap ~= nil
@@ -203,8 +222,8 @@ T.check(rally.status().nextCheckpoint == 2 and rally.status().race.delta and ral
 rivalPos = mapVec(0, 0, 0)
 pos.lat = .0075
 rally.onUpdate(1, 1)
-T.check(placed and placed.y > .0075 * M_PER_DEG - 60 and placed.y < .0075 * M_PER_DEG,
-  'a rival left far behind is put back on the route behind the player')
+T.check(placed and placed.y > .0075 * M_PER_DEG - 110 and placed.y < .0075 * M_PER_DEG - 70,
+  'a rival left far behind is put back on the route ~90 m behind the player')
 
 -- Verify groundHeight nil skips respawn, and 'land' kind triggers behind-respawn even under MAX_BEHIND_M.
 local origGround = beamngEarth_api.groundHeight
@@ -512,12 +531,12 @@ T.check(rally.race(), 'race starts for leading-crash test')
 rally.onUpdate(1, 1)
 rally.onUpdate(3, 3)
 pos.lat, pos.speed = .001, 20
-rivalPos = mapVec(25, .003 * M_PER_DEG, 0)
+rivalPos = mapVec(25, .001 * M_PER_DEG + 60, 0)
 rivalSpeed, rivalUp = 0, 0
 placed, kicked = nil, nil
 rally.onUpdate(1, 6) -- clear grace
-rally.onUpdate(1, 2) -- trigger flip reset while > 20 m ahead of player
-T.check(placed and placed.y > .0025 * M_PER_DEG and math.abs(placed.x) < 1,
+rally.onUpdate(1, 2) -- trigger flip reset while > 20 m ahead of player (inside 160 m bubble)
+T.check(placed and placed.y > .001 * M_PER_DEG + 40 and math.abs(placed.x) < 1,
   'leading crashed rival resets onto the road at its current progress, not behind player')
 rally.onUpdate(1, 1)
 T.check(kicked == nil, 'leading crashed rival resets with standing start instead of flying kick')

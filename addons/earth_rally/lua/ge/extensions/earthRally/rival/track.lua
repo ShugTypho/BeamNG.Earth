@@ -108,17 +108,58 @@ function M.direction(a, track, s)
   return normalize(x1 - x0, y1 - y0)
 end
 
--- Speed cap (m/s) when the rival is far ahead of the player, or nil for unrestricted pace.
+-- Speed cap (m/s) when the rival is ahead of the player, or nil for unrestricted pace.
 -- Smoothly tapers toward the player's speed so the rival stays inside the streamed terrain block
 -- instead of braking to a stop at a hard threshold.
-function M.paceSpeed(cfg, gapVal, playerSpeed)
-  if not gapVal or gapVal <= cfg.PACE_START_M then return nil end
+function M.paceSpeed(cfg, gapVal, playerSpeed, slot)
+  local slotOff = ((tonumber(slot) or 1) - 1) * (cfg.PACK_STAGGER_M or 0)
+  local startM = cfg.PACE_START_M + slotOff
+  local fullM = cfg.PACE_FULL_M + slotOff
+  if not gapVal or gapVal <= startM then return nil end
   local ps = math.max(0, tonumber(playerSpeed) or 0)
   local lo = math.max(cfg.PACE_MIN_SPEED, ps * 0.85)
-  if gapVal >= cfg.PACE_FULL_M then return lo end
-  local t = (gapVal - cfg.PACE_START_M) / (cfg.PACE_FULL_M - cfg.PACE_START_M)
+  if gapVal >= fullM then return lo end
+  local t = (gapVal - startM) / math.max(1, fullM - startM)
   local hi = math.max(cfg.PACE_MAX_SPEED, ps + 15)
   return hi + t * (lo - hi)
+end
+
+-- Proportional planned-speed multiplier in [PACE_MIN_SCALE, 1.0] for Custom AI when ahead:
+-- scales the rival's own planned speed (straights + corners together) instead of clamping to playerSpeed.
+function M.paceScale(cfg, gapVal, slot, nearFinish)
+  if nearFinish or not gapVal then return 1.0 end
+  local slotOff = ((tonumber(slot) or 1) - 1) * (cfg.PACK_STAGGER_M or 0)
+  local startM = cfg.PACE_START_M + slotOff
+  local fullM = cfg.PACE_FULL_M + slotOff
+  if gapVal <= startM then return 1.0 end
+  local minScale = cfg.PACE_MIN_SCALE or 0.72
+  if gapVal >= fullM then return minScale end
+  local t = (gapVal - startM) / math.max(1, fullM - startM)
+  return 1.0 + t * (minScale - 1.0)
+end
+
+-- Proximity rubberband skill modulation in [0.60, 1.00]:
+-- eases cornering/throttle skill down when ahead (>PACE_START_M) and boosts toward 1.00 when behind (<-RB_BEHIND_START_M),
+-- leaving wheel-to-wheel racing inside [-50 m, +80 m] untouched.
+function M.rubberBandSkill(cfg, baseSkill, gapVal, slot, nearFinish)
+  local base = math.max(0.60, math.min(1.00, tonumber(baseSkill) or 1.00))
+  if not gapVal then return base end
+  local slotOff = ((tonumber(slot) or 1) - 1) * (cfg.PACK_STAGGER_M or 0)
+  if gapVal > 0 then
+    if nearFinish then return base end
+    local startM = cfg.PACE_START_M + slotOff
+    local fullM = cfg.PACE_FULL_M + slotOff
+    if gapVal <= startM then return base end
+    local t = math.min(1, (gapVal - startM) / math.max(1, fullM - startM))
+    return math.max(0.60, base - t * (cfg.RB_AHEAD_DROP or 0.18))
+  else
+    local behind = -gapVal
+    local bStart = (cfg.RB_BEHIND_START_M or 50) + slotOff
+    local bFull = (cfg.RB_BEHIND_FULL_M or 130) + slotOff
+    if behind <= bStart then return base end
+    local t = math.min(1, (behind - bStart) / math.max(1, bFull - bStart))
+    return base + t * (1.00 - base)
+  end
 end
 
 -- 3-point Menger curvature (1/m) of the GPS track around distance s.

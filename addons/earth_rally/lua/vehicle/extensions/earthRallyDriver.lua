@@ -86,6 +86,7 @@ local st = {
     aggression = 1.0,
     frictionMult = 1.05,
     speedCap = 200.0,
+    paceScale = 1.0,
     avoidCars = true,
     debugDraw = 'off',
   },
@@ -277,6 +278,7 @@ function M.updateGFX(dt)
   if math.abs(avoidShift) > 1.2 and math.abs(kHere) > 0.008 then
     vTarget = vTarget * 0.92
   end
+  if st.params.paceScale and st.params.paceScale < 1.0 then vTarget = vTarget * st.params.paceScale end
   if st.params.speedCap and st.params.speedCap < vTarget then vTarget = st.params.speedCap end
   local vLine = vTarget
   local activeAvoidCap = overtake.smoothAvoidCap(st, CFG, dt, avoidCap, vLine, vFwd)
@@ -377,6 +379,7 @@ function M.setParams(p)
     st.params.speedCap = p.speedCap
     needRebuild = true
   end
+  if type(p.paceScale) == 'number' then st.params.paceScale = clamp(p.paceScale, 0.35, 1.0) end
   if type(p.avoidCars) == 'boolean' then st.params.avoidCars = p.avoidCars end
   if type(p.debugDraw) == 'string' then st.params.debugDraw = p.debugDraw end
   if needRebuild and st.path then speedplan.rebuildSpeeds(st, CFG, calibration) end
