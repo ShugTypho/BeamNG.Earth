@@ -87,7 +87,7 @@ local main = require('earthRally/main')
 
 -- 1. Complete exported M.* API surface
 local expectedExports = {
-  'reload', 'select', 'teleport', 'start', 'race', 'watch', 'cancel', 'status', 'raceStatus',
+  'reload', 'select', 'teleport', 'teleportForward', 'start', 'race', 'watch', 'cancel', 'status', 'raceStatus',
   'setAggression', 'setAvoidCars', 'setRacing', 'setRubberBand', 'setAiParams',
   'setPedalAssist', 'setCustomDriver', 'setRacingLine', 'setParam', 'setDebugDraw', 'applyPreset',
   'setRivalCount', 'setOpponentMode',
@@ -410,9 +410,9 @@ check(mockRivals[1]._s.graphCalls == bGraph + 1 and mockRivals[1]._s.mapCalls ==
 prepStageReady(); m2.race()
 events = {}
 m2.onExtensionUnloaded()
-local uAi, uDesp, uZone, uRel = idxOf(events, 'aitest.cancel'), idxOf(events, 'despawn:1'), idxOf(events, 'startzone.clear'), idxOf(events, 'freeze:false')
-check(uAi and uDesp and uZone and uRel and uAi < uDesp and uDesp < uZone and uZone < uRel,
-  'onExtensionUnloaded order: aitest.cancel -> despawnRivals -> startzone.clear -> release')
+local uAi, uDesp, uRel = idxOf(events, 'aitest.cancel'), idxOf(events, 'despawn:1'), idxOf(events, 'freeze:false')
+check(uAi and uDesp and uRel and uAi < uDesp and uDesp < uRel,
+  'onExtensionUnloaded order: aitest.cancel -> despawnRivals -> release')
 
 print(string.format('Passed: %d, Failed: %d', T.passed, T.failed))
 if T.failed > 0 then os.exit(1) end

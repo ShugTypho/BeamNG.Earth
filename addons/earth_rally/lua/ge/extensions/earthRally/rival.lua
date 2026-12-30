@@ -73,6 +73,7 @@ M.FLIP_S = 1.5
 
 M.track = trackMod.track
 M.progress = trackMod.progress
+M.progressInRange = trackMod.progressInRange
 M.pointAt = trackMod.pointAt
 M.direction = trackMod.direction
 M.curvatureAhead = trackMod.curvatureAhead

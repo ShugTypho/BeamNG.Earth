@@ -130,7 +130,6 @@ angular.module('beamng.apps')
               '<span>Mode: {{ rivalCount() === 0 ? \'Time Trial\' : rivalCount() + (rivalCount() === 1 ? \' Rival\' : \' Rivals\') + \' (\' + opponentModeLabel() + \')\' }}</span>' +
             '</div>' +
             '<div class="er-msg" ng-class="{err: !!error}">{{ error || displayMessage() }}</div>' +
-            '<div class="er-warn" ng-if="data.markerWarning">{{ data.markerWarning }}</div>' +
             '<div class="er-warn" ng-if="data.scoreWarning">{{ data.scoreWarning }}</div>' +
             '<div class="er-warn" ng-if="data.aiTest && data.aiTest.warning">{{ data.aiTest.warning }}</div>' +
             '<div class="er-grid3">' +
@@ -138,8 +137,9 @@ angular.module('beamng.apps')
               '<button class="er-btn" ng-click="action(\'teleport\')" ng-disabled="busy || active || !canTeleport()">Teleport</button>' +
               '<button class="er-btn danger" ng-click="action(\'cancel\')" ng-disabled="busy || (!active && !data.held)">Cancel</button>' +
             '</div>' +
-            '<div class="er-grid3">' +
+            '<div class="er-grid2">' +
               '<button class="er-btn" ng-click="action(\'estimatePar\')" ng-disabled="busy || !data.routeReady">Estimate Par</button>' +
+              '<button class="er-btn" ng-click="action(\'teleportForward\')" ng-disabled="busy || !canTeleportForward()" title="Teleport 50 m forward along route (no map reload)">+50m Fwd</button>' +
               '<button class="er-btn" ng-class="{active: showCodriverMenu}" ng-click="toggleCodriverMenu()">Co-Driver</button>' +
               '<button class="er-btn" ng-class="{active: showAiMenu}" ng-click="toggleAiMenu()">AI Menu</button>' +
             '</div>' +
@@ -358,6 +358,10 @@ angular.module('beamng.apps')
       scope.canTeleport = function () {
         return scope.data.canTeleport != null ? !!scope.data.canTeleport : (!scope.data.gpsMode && scope.stages.length > 0)
       }
+      scope.canTeleportForward = function () {
+        if (!scope.data.routeReady || scope.data.held) return false
+        return scope.data.state !== 'teleporting' && scope.data.state !== 'countdown'
+      }
       scope.canStart = function () {
         if (!scope.data.routeReady || scope.data.held) return false
         if (scope.data.gpsMode) return scope.data.state === 'idle' || scope.data.state === 'ready' || scope.data.state === 'finished'
@@ -379,7 +383,7 @@ angular.module('beamng.apps')
         })
       }
       scope.action = function (method) {
-        if (['teleport', 'start', 'watch', 'cancel', 'estimatePar'].indexOf(method) !== -1) call(method)
+        if (['teleport', 'teleportForward', 'start', 'watch', 'cancel', 'estimatePar'].indexOf(method) !== -1) call(method)
       }
       scope.toggleAiMenu = function () {
         scope.showAiMenu = !scope.showAiMenu

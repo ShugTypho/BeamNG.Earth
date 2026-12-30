@@ -62,6 +62,20 @@ function M.progress(track, p, hint)
   return scan(track, p, 1, n)
 end
 
+-- Distance along the track of the point nearest to p within [0, maxS].
+function M.progressInRange(track, p, maxS)
+  local n = #track.pts - 1
+  if n < 1 then return nil end
+  local last = n
+  if maxS and maxS < track.total then
+    last = 1
+    while last < n and track.cum[last] < maxS do
+      last = last + 1
+    end
+  end
+  return scan(track, p, 1, last)
+end
+
 function M.pointAt(track, s)
   s = math.max(0, math.min(track.total, s))
   local lo, hi = 1, #track.pts - 1
@@ -84,7 +98,10 @@ M.normalize = normalize
 
 -- Game-frame travel direction of the track at distance s.
 function M.direction(a, track, s)
-  local p0, p1 = M.pointAt(track, s), M.pointAt(track, s + 10)
+  local span = math.min(10, track.total)
+  local s0 = math.max(0, math.min(s, track.total - span))
+  local s1 = math.min(track.total, s0 + span)
+  local p0, p1 = M.pointAt(track, s0), M.pointAt(track, s1)
   local x0, y0 = a.toGame(p0.lat, p0.lon, 0)
   local x1, y1 = a.toGame(p1.lat, p1.lon, 0)
   if not (x0 and x1) then return nil end

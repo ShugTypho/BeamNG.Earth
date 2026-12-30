@@ -235,6 +235,22 @@ intervalCallback()
 assert.equal(scope.statusBadgeText(), 'GOLD')
 assert.equal(scope.statusBadgeClass(), 'gold')
 assert.equal(scope.progressPct(), 100)
+// +50m Fwd button & removal of markerWarning
+assert.doesNotMatch(factory().template, /markerWarning/)
+assert.match(factory().template, /action\('teleportForward'\)/)
+snapshot.routeReady = true
+snapshot.held = false
+snapshot.state = 'running'
+intervalCallback()
+assert.equal(scope.canTeleportForward(), true)
+scope.action('teleportForward')
+assert.ok(calls.some(code => code.includes('e.teleportForward()')))
+snapshot.state = 'countdown'
+intervalCallback()
+assert.equal(scope.canTeleportForward(), false)
+snapshot.state = 'teleporting'
+intervalCallback()
+assert.equal(scope.canTeleportForward(), false)
 // Verify every ng-click button in the template reaches its scope handler & real main.lua export
 const mainLua = readFileSync(new URL('../lua/ge/extensions/earthRally/main.lua', import.meta.url), 'utf8')
 const luaExports = new Set([...mainLua.matchAll(/^function M\.(\w+)\s*\(/gm)].map(m => m[1]))

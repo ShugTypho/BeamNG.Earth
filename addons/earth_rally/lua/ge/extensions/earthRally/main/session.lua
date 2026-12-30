@@ -74,7 +74,7 @@ function M.begin(ctx, withRival, withWatch)
     end
   end
   if gpsMode then st.adhocStage = stage end
-  st.activeStage, st.alignPending = stage, false
+  st.activeStage, st.alignPending, st.alignTimer, st.roadAligned = stage, false, nil, false
   st.state = 'countdown'
   if withWatch then
     st.message = 'AI taking over...'
@@ -99,9 +99,9 @@ function M.stepTeleporting(ctx, a, dtReal)
   end
   local ok, why = ctx.routeMod.route(stage, a)
   if not ok then ctx.cancel('GPS route refused: ' .. (why or 'unknown error')) return end
-  st.state, st.message, st.teleportTime, st.teleportDone, st.alignPending =
-    'ready', 'Waiting for the GPS route. Check the map for errors.', nil, nil, true
-  ctx.routeMod.tryAlignToRoute(ctx)
+  st.state, st.message, st.teleportTime, st.teleportDone, st.alignPending, st.alignTimer, st.roadAligned =
+    'ready', 'Waiting for the GPS route. Check the map for errors.', nil, nil, true, 0, false
+  ctx.routeMod.tryAlignToRoute(ctx, 0)
 end
 
 function M.stepCountdown(ctx, a, v, dtReal, dtSim)

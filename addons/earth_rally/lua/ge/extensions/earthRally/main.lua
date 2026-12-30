@@ -1,6 +1,5 @@
 local M = {}
 local stages = require('earthRally/stages')
-local startzone = require('earthRally/startzone').new()
 local scores = require('earthRally/scores').new()
 local rivalLib = require('earthRally/rival')
 local roster = require('earthRally/roster')
@@ -19,7 +18,6 @@ local CFG = {
   COUNTDOWN = 3,
   TELEPORT_TIMEOUT = 180,
   START_RADIUS = 60,
-  START_MARKER_RADIUS = 30,
   JUMP_PENALTY = 30,
   RIVAL_TIMEOUT = 20,
 }
@@ -38,10 +36,11 @@ local st = {
   heldId = nil,
   runVehicle = nil,
   alignPending = false,
+  alignTimer = nil,
+  roadAligned = false,
   adhocStage = nil,
   adhocTeleported = false,
   activeStage = nil,
-  markerWarning = nil,
   penalty = 0,
   splits = {},
   runBest = nil,
@@ -123,7 +122,7 @@ local function cancel(reason)
   st.raceMode, st.watchMode, st.loggingRival, st.lastWatchCrashes = false, false, false, 0
   local ok, why = release()
   st.previous, st.teleportDone, st.teleportTime, st.runVehicle = nil, nil, nil, nil
-  st.alignPending, st.adhocTeleported = false, false
+  st.alignPending, st.alignTimer, st.roadAligned, st.adhocTeleported = false, nil, false, false
   st.parTarget, st.parMedal = nil, nil
   st.state = 'idle'
   st.message = ok and reason or (reason .. ' ' .. why .. ' Press Cancel to retry.')
@@ -170,7 +169,7 @@ function M.reload()
   if not found then st.list, st.message = {}, why return false, why end
   st.list, st.selected, st.state, st.message = found, 1, 'idle', 'Select a stage and teleport to its start.'
   st.elapsed, st.nextCheckpoint, st.previous = 0, 1, nil
-  st.alignPending, st.adhocStage, st.adhocTeleported, st.activeStage, st.parTarget = false, nil, false, nil, nil
+  st.alignPending, st.alignTimer, st.roadAligned, st.adhocStage, st.adhocTeleported, st.activeStage, st.parTarget = false, nil, false, nil, false, nil, nil
   resetResult()
   return true
 end
@@ -191,7 +190,7 @@ function M.select(index)
   if not st.list[index] then return false, 'Invalid stage.' end
   st.selected, st.state, st.message = index, 'idle', 'Teleport to the start.'
   st.elapsed, st.nextCheckpoint, st.previous = 0, 1, nil
-  st.alignPending, st.adhocStage, st.adhocTeleported, st.activeStage, st.parTarget = false, nil, false, nil, nil
+  st.alignPending, st.alignTimer, st.roadAligned, st.adhocStage, st.adhocTeleported, st.activeStage, st.parTarget = false, nil, false, nil, false, nil, nil
   resetResult()
   return true
 end
@@ -214,10 +213,12 @@ function M.teleport()
   if not ok then return false, why or 'Teleport refused.' end
   st.state, st.message = 'teleporting', 'Loading the stage start...'
   st.teleportTime, st.teleportDone, st.elapsed, st.nextCheckpoint, st.previous = 0, false, 0, 1, nil
-  st.alignPending, st.adhocTeleported, st.parTarget = false, (st.selected == 0), nil
+  st.alignPending, st.alignTimer, st.roadAligned, st.adhocTeleported, st.parTarget = false, nil, false, (st.selected == 0), nil
   resetResult()
   return true
 end
+
+function M.teleportForward(distM) return routeMod.teleportForward(ctx, distM) end
 
 function M.start() return sessionMod.begin(ctx, st.rivalCount > 0, false) end
 function M.race() return sessionMod.begin(ctx, true, false) end
@@ -243,7 +244,7 @@ function M.status()
     state = st.state, message = st.message, elapsed = st.elapsed + st.penalty,
     countdown = math.ceil(st.countdown), nextCheckpoint = st.nextCheckpoint,
     checkpointCount = stage and #stage.checkpoints or 0, held = st.heldId ~= nil,
-    routeReady = readyRoute, markerWarning = st.markerWarning,
+    routeReady = readyRoute,
     penalty = st.penalty, bestTime = best and best.time or nil, splitDelta = st.splitDelta, splitIndex = st.splitIndex,
     scoreWarning = st.scoreWarning, race = M.raceStatus(), watchMode = st.watchMode,
     logRival = st.logRival, loggingRival = st.loggingRival,
@@ -374,31 +375,9 @@ function M.onVehicleDestroyed(id)
   if st.runVehicle and id == st.runVehicle then cancel('Stage cancelled: vehicle destroyed.') end
 end
 
-local function drawStartZone(dt)
-  local stage = (st.selected == 0) and (st.adhocTeleported and st.adhocStage or nil) or st.list[st.selected]
-  local a = api()
-  if (st.state ~= 'ready' and st.state ~= 'countdown') or not stage or not a or not a.inWorld()
-      or not a.connected() or not a.ready() then
-    startzone.clear()
-    st.markerWarning = nil
-    return
-  end
-  local p = a.pose()
-  if not p or p.camera or stages.distance(p, stage.start) > CFG.START_RADIUS + 200 then
-    startzone.clear()
-    st.markerWarning = nil
-    return
-  end
-  local called, ok, why = pcall(startzone.draw, a, p, stage.start, CFG.START_MARKER_RADIUS, dt)
-  if not called then ok, why = false, 'Start zone drawing failed: ' .. tostring(ok) end
-  if not ok and st.markerWarning ~= why and log then log('W', 'earthRally', why) end
-  st.markerWarning = ok and nil or why
-end
-
 function M.onUpdate(dtReal, dtSim)
-  drawStartZone(dtReal)
   if st.state == 'ready' and st.alignPending then
-    routeMod.tryAlignToRoute(ctx)
+    routeMod.tryAlignToRoute(ctx, dtReal)
   end
   if st.state ~= 'teleporting' and st.state ~= 'countdown' and st.state ~= 'running' then return end
   local a = api()
@@ -445,7 +424,6 @@ function M.onExtensionUnloaded()
   pacenotes.stop()
   st.paceTrack, st.paceHint = nil, nil
   packMod.despawnRivals(ctx)
-  startzone.clear()
   st.raceMode, st.watchMode, st.loggingRival, st.lastWatchCrashes = false, false, false, 0
   local ok, why = release()
   if not ok and log then log('E', 'earthRally', why) end

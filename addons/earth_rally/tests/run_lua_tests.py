@@ -10,7 +10,6 @@ DEFAULT_SUITES = [
     'addons/earth_rally/tests/test_partime.lua',
     'addons/earth_rally/tests/test_rally.lua',
     'addons/earth_rally/tests/test_scores.lua',
-    'addons/earth_rally/tests/test_startzone.lua',
 ]
 
 

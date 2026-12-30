@@ -78,8 +78,7 @@ rally.onBeamNGEarthTeleported()
 rally.onUpdate(1, 1)
 T.check(rally.status().state == 'ready' and destination.lat == .001, 'submits route after teleport')
 rally.onUpdate(0, 0)
-T.check(markerLines == 48, 'shows start ring when stage is ready')
-T.check(markerFirst and math.abs(markerFirst.x - 30) < 1e-8, 'start marker has a 30 m radius')
+T.check(markerLines == 0, 'does not draw red start ring when stage is ready')
 T.check(not rally.start(), 'cannot start before route planning')
 routeVersion = 1
 local savedWaypoint = waypoints[1]
@@ -294,6 +293,176 @@ do
   T.check(#resCustom.specs == 2 and resCustom.specs[1].model ~= 'vivace' and resCustom.specs[2].model ~= 'vivace',
     'match mode with serialized custom partConfig still picks distinct rivals')
   _G.core_vehicles, _G.gameplay_vehiclePerformance, _G.extensions = prevCV, prevPerf, prevExt
+end
+
+-- Alignment retry when groundHeight initially returns non-terrain ('land')
+do
+  local origGround = beamngEarth_api.groundHeight
+  local kind = 'land'
+  beamngEarth_api.groundHeight = function() return 0, kind end
+  alignedPos, alignedRot, alignCalls = nil, nil, 0
+  pos.lat, pos.lon, pos.speed = 0, 0, 0
+  T.check(rally.teleport(), 'teleport for retry alignment check')
+  rally.onBeamNGEarthTeleported()
+  rally.onUpdate(0.5, 0.5)
+  T.check(alignCalls == 0, 'alignment defers when groundHeight is not terrain yet')
+  kind = 'terrain'
+  rally.onUpdate(0.5, 0.5)
+  T.check(alignCalls == 1 and alignedRot and alignedRot.dy > 0.9, 'alignment retries and succeeds once terrain loads')
+  beamngEarth_api.groundHeight = origGround
+end
+
+-- Alignment skips OSRM initial U-turn stub (car faces outbound route, not 180 deg backwards)
+do
+  local origRoute = beamngEarth_api.gpsRoute
+  -- Route goes 20 m south (wrong way), U-turns, and goes north past start
+  beamngEarth_api.gpsRoute = function()
+    return { points = {
+      { 0, 0 },
+      { -20 / 111195, 0 },
+      { -20 / 111195, 4 / 111195 },
+      { 0, 4 / 111195 },
+      { 100 / 111195, 4 / 111195 },
+    } }
+  end
+  alignedPos, alignedRot, alignCalls = nil, nil, 0
+  pos.lat, pos.lon, pos.speed = 0, 0, 0
+  T.check(rally.teleport(), 'teleport for U-turn stub alignment check')
+  rally.onBeamNGEarthTeleported()
+  rally.onUpdate(0.5, 0.5)
+  T.check(alignCalls == 1 and alignedRot and alignedRot.dy > 0.9,
+    'aligns car facing outbound north direction instead of backwards U-turn stub')
+  beamngEarth_api.gpsRoute = origRoute
+end
+
+-- Alignment skips 90-degree perpendicular connector spur onto main road
+do
+  local origRoute = beamngEarth_api.gpsRoute
+  -- Route starts 10 m east (90 deg connector) then turns north along main road
+  beamngEarth_api.gpsRoute = function()
+    return { points = {
+      { 0, 0 },
+      { 0, 10 / 111195 },
+      { 100 / 111195, 10 / 111195 },
+    } }
+  end
+  alignedPos, alignedRot, alignCalls = nil, nil, 0
+  pos.lat, pos.lon, pos.speed = 0, 0, 0
+  T.check(rally.teleport(), 'teleport for 90-deg spur alignment check')
+  rally.onBeamNGEarthTeleported()
+  rally.onUpdate(0.5, 0.5)
+  T.check(alignCalls == 1 and alignedRot and alignedRot.dy > 0.9,
+    'aligns car along main road instead of 90-deg start connector')
+  beamngEarth_api.gpsRoute = origRoute
+end
+
+-- Teleport forward (+50m) uses local safeTeleport without api.teleport and with no run penalty
+do
+  local earthTeleports = 0
+  local origEarthTp = beamngEarth_api.teleport
+  local origRoute = beamngEarth_api.gpsRoute
+  beamngEarth_api.teleport = function() earthTeleports = earthTeleports + 1; return true end
+  -- Route runs due east for 200 m
+  beamngEarth_api.gpsRoute = function()
+    return { points = { { 0, 0 }, { 0, 200 / 111195 } } }
+  end
+  pos.lat, pos.lon, pos.speed = 0, 0, 0
+  alignedPos, alignedRot, alignCalls = nil, nil, 0
+  local okFwd, whyFwd = rally.teleportForward()
+  T.check(okFwd == true, 'teleportForward succeeds in ready state: ' .. tostring(whyFwd))
+  T.check(earthTeleports == 0, 'teleportForward does not call api.teleport (no map reload)')
+  T.check(alignCalls == 1 and alignedPos and math.abs(alignedPos.x - 50) < 1 and alignedRot and alignedRot.dx > 0.9,
+    'teleportForward moves 50 m along route facing east')
+
+  -- Near end of route: direction stays east (not degenerate north)
+  pos.lat, pos.lon = 0, 190 / 111195
+  alignedPos, alignedRot, alignCalls = nil, nil, 0
+  T.check(rally.teleportForward() == true, 'teleportForward near end of route clamps to end')
+  T.check(alignCalls == 1 and alignedRot and alignedRot.dx > 0.9,
+    'teleportForward at route end preserves east tangent instead of due north')
+
+  -- During an active run: teleportForward incurs NO 30-second position-jump penalty
+  beamngEarth_api.gpsRoute = origRoute
+  pos.lat, pos.lon, pos.speed = 0, 0, 0
+  T.check(rally.start(), 'start stage for running teleportForward test')
+  rally.onUpdate(3, 3)
+  T.check(rally.status().state == 'running', 'stage is running')
+  alignedPos, alignedRot, alignCalls = nil, nil, 0
+  T.check(rally.teleportForward() == true, 'teleportForward allowed while running')
+  T.check(alignCalls == 1 and alignedPos and math.abs(alignedPos.y - 50) < 1, 'teleports 50 m north while running')
+  pos.lat = 50 / 111195
+  rally.onUpdate(0.1, 0.1)
+  T.check(rally.status().penalty == 0 and rally.status().state == 'running',
+    'teleportForward during run adds zero jump penalty')
+  rally.cancel()
+
+  -- Refuses when terrain ahead is not loaded
+  local origGround = beamngEarth_api.groundHeight
+  beamngEarth_api.groundHeight = function() return 0, 'land' end
+  local okLand, whyLand = rally.teleportForward()
+  T.check(not okLand and whyLand:find('Terrain ahead', 1, true), 'teleportForward refuses when ahead is not terrain')
+  beamngEarth_api.groundHeight = origGround
+  beamngEarth_api.teleport = origEarthTp
+end
+
+-- Stage 1 immediate road alignment (before GPS is ready) + Stage 2 GPS refinement after >30s wait
+do
+  local origMap = _G.map
+  local origRoute = beamngEarth_api.gpsRoute
+  local curCarDir = vec3(0, 1, 0)
+  local curCarPos = vec3(0, 0, 0)
+  car.getDirectionVector = function() return curCarDir end
+  car.getPosition = function() return curCarPos end
+  _G.map = {
+    getMap = function()
+      return {
+        nodes = {
+          n1 = { pos = vec3(0, -10, 0), links = { n2 = { oneWay = false } } },
+          n2 = { pos = vec3(0, 20, 0), links = { n1 = { oneWay = false } } },
+        },
+      }
+    end,
+    findClosestRoad = function() return 'n1', 'n2', 2 end,
+  }
+  alignedPos, alignedRot, alignCalls = nil, nil, 0
+  pos.lat, pos.lon, pos.speed = 0, 0, 0
+  routeVersion = 0 -- GPS not ready yet!
+  T.check(rally.teleport(), 'teleport when GPS is not ready yet')
+  rally.onBeamNGEarthTeleported()
+  rally.onUpdate(0.5, 0.5)
+  T.check(alignCalls == 1 and alignedRot and alignedRot.dy > 0.9,
+    'Stage 1 aligns immediately to closest road facing checkpoint 1 without waiting for GPS')
+  -- Simulate GPS taking 40 seconds (> 15s ALIGN_TIMEOUT_S) to plan in a new area
+  rally.onUpdate(20, 20)
+  rally.onUpdate(20, 20)
+  T.check(alignCalls == 1, 'Stage 1 runs only once while waiting for GPS')
+  -- GPS finally arrives heading east (e.g. switchback); Stage 2 refines heading!
+  curCarDir = vec3(0, 1, 0)
+  beamngEarth_api.gpsRoute = function()
+    return { points = { { 0, 0 }, { 0, 100 / 111195 } } }
+  end
+  routeVersion = 1
+  rally.onUpdate(0.5, 0.5)
+  T.check(alignCalls == 2 and alignedRot and alignedRot.dx > 0.9,
+    'Stage 2 refines alignment once GPS finally arrives even after 40s wait')
+
+  -- If Stage 1 already aligned within 20 deg of GPS route, Stage 2 skips redundant teleport
+  alignedPos, alignedRot, alignCalls = nil, nil, 0
+  routeVersion = 0
+  beamngEarth_api.gpsRoute = origRoute -- north, matching road n1->n2
+  curCarDir = vec3(0, 1, 0)
+  curCarPos = vec3(0, 0, 0)
+  T.check(rally.teleport(), 'teleport for already-aligned Stage 2 skip check')
+  rally.onBeamNGEarthTeleported()
+  rally.onUpdate(0.5, 0.5)
+  T.check(alignCalls == 1, 'Stage 1 aligns to north road')
+  routeVersion = 1
+  rally.onUpdate(0.5, 0.5)
+  T.check(alignCalls == 1, 'Stage 2 skips redundant teleport when Stage 1 already matches GPS heading')
+
+  car.getDirectionVector, car.getPosition = nil, nil
+  _G.map = origMap
+  beamngEarth_api.gpsRoute = origRoute
 end
 
 print(string.format('earth rally: %d passed, %d failed', T.passed, T.failed))
