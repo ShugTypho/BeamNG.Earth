@@ -19,17 +19,19 @@ M.PACE_MIN_SPEED = 3
 M.PACE_MIN_SCALE = 0.72
 M.HOLD_AHEAD_M = 200
 M.RESUME_AHEAD_M = 185
+M.HOLD_AHEAD_SPEED = 13.89 -- 50 km/h rolling hold when ahead on loaded terrain
 M.EDGE_HOLD_M = 90
 M.EDGE_RESUME_M = 120
-M.MAX_BEHIND_M = 150
-M.RESPAWN_BEHIND_M = 90
+M.MAX_BEHIND_M = 400
+M.RESPAWN_BEHIND_M = 50
 M.RESPAWN_MAX_SPEED = 25
 M.RESPAWN_SPEED_SCALE = 0.25
-M.REPOSITION_SPEED_SCALE = 0.80
+M.REPOSITION_SPEED_SCALE = 0.85
 M.FINISH_EXEMPT_M = 200
 M.RB_AHEAD_DROP = 0.18
 M.RB_BEHIND_START_M = 50
 M.RB_BEHIND_FULL_M = 130
+M.RB_BOOST_MAX = 4.0
 M.PACK_STAGGER_M = 12
 M.SPAWN_AHEAD_M = 8
 M.SPAWN_LAT_M = 3.0
@@ -141,7 +143,7 @@ function M.new()
     st.hint, st.playerHint, st.driveTimer, st.speedTimer, st.respawnWait, st.staleCooldown = nil, nil, 0, 0, 0, 0
     st.planEnd, st.lastChain, st.lastRawIds, st.lastTail = nil, nil, nil, nil
     st.rlCommitted, st.rlCommittedEndS, st.rlForceStart = nil, nil, false
-    st.lastSpeedCap, st.lastPaceScale, st.lastSentAgg, st.lastSentAware, st.launchRevved = nil, nil, nil, nil, false
+    st.lastSpeedCap, st.lastPaceScale, st.lastBoostAccel, st.lastSentAgg, st.lastSentAware, st.launchRevved = nil, nil, nil, nil, nil, false
     st.lastGeo, st.wasRebasing, st.holding, st.assisted, st.logging = nil, false, false, false, false
     st.grace, st.stuckT, st.flipT, st.kick = 0, 0, 0, nil
     st.crashes, st.replanSeq, st.rlAppends, st.rlRestarts, st.mapSwaps = 0, 0, 0, 0, 0
@@ -387,7 +389,7 @@ function M.new()
         return true
       end
     end
-    local cap, paceScale = nil, 1.0
+    local cap, paceScale, boostAccel = nil, 1.0, 0.0
     if st.owned then
       local nearFinish = st.track and s and (st.track.total - s) < M.FINISH_EXEMPT_M
       local holdProbe = nil
@@ -403,15 +405,14 @@ function M.new()
         st.grace = M.GRACE_S
         st.driveTimer = M.DRIVE_INTERVAL_S
       elseif (holdProbe == false) or ((not nearFinish) and st.gap > M.HOLD_AHEAD_M + slotOff) then
-        recoveryMod.hold(st, cmdMod, obj)
+        recoveryMod.hold(st, cmdMod, obj, holdProbe == false and 0.0 or M.HOLD_AHEAD_SPEED)
         return true
       end
-      if not nearFinish then
-        if st.customDriver then
-          paceScale = trackMod.paceScale(M, st.gap, st.ext.packSlot, nearFinish)
-        else
-          cap = trackMod.paceSpeed(M, st.gap, playerPose.speed, st.ext.packSlot)
-        end
+      if st.customDriver then
+        if not nearFinish then paceScale = trackMod.paceScale(M, st.gap, st.ext.packSlot, nearFinish) end
+        boostAccel = trackMod.catchupBoost(M, st.gap, st.ext.packSlot)
+      elseif not nearFinish then
+        cap = trackMod.paceSpeed(M, st.gap, playerPose.speed, st.ext.packSlot)
       end
     end
     local effectiveNearby = nearby
@@ -424,13 +425,13 @@ function M.new()
       st.driveTimer = 0
       st.speedTimer = 0
       steerMod.steer(M, trackMod, cmdMod, pathMod, st, a, obj, s, pos, rivalSpeed, cap, playerPose and playerPose.speed or rivalSpeed, paceScale)
-      cmdMod.applySpeed(M, st, obj, cap, paceScale)
+      cmdMod.applySpeed(M, st, obj, cap, paceScale, boostAccel)
       cmdMod.applyAggression(M, trackMod, st, obj, s, rivalSpeed)
       cmdMod.applyAwareness(M, trackMod, st, obj, s, rivalSpeed, here, effectiveNearby)
       cmdMod.applyCustomObstacles(st, a, obj, effectiveNearby)
     elseif st.speedTimer >= M.SPEED_INTERVAL_S then
       st.speedTimer = 0
-      cmdMod.applySpeed(M, st, obj, cap, paceScale)
+      cmdMod.applySpeed(M, st, obj, cap, paceScale, boostAccel)
       cmdMod.applyAggression(M, trackMod, st, obj, s, rivalSpeed)
       cmdMod.applyAwareness(M, trackMod, st, obj, s, rivalSpeed, here, effectiveNearby)
       cmdMod.applyCustomObstacles(st, a, obj, effectiveNearby)
@@ -449,7 +450,7 @@ function M.new()
     st.state, st.driveTimer, st.speedTimer, st.respawnWait, st.prev, st.grace = 'racing', startTimer, 0, 0, nil, M.GRACE_S
     st.planEnd, st.lastChain, st.lastRawIds, st.lastTail = nil, nil, nil, nil
     st.rlCommitted, st.rlCommittedEndS, st.rlForceStart = nil, nil, false
-    st.lastSpeedCap, st.lastPaceScale, st.lastSentAgg, st.lastSentAware, st.launchRevved = nil, nil, nil, nil, false
+    st.lastSpeedCap, st.lastPaceScale, st.lastBoostAccel, st.lastSentAgg, st.lastSentAware, st.launchRevved = nil, nil, nil, nil, nil, false
     st.ext.pendingLineLaunch = nil
     st.logging = M.DEBUG_LOG
     if st.logging and log then

@@ -1,12 +1,13 @@
 local M = {}
 
-function M.hold(st, cmdMod, obj)
+function M.hold(st, cmdMod, obj, holdSpeed)
   st.holding = true
   st.ext.pendingLineLaunch = nil
   if st.customDriver then
-    -- Keep earthRallyDriver active so the car stays on the road while braking smoothly to a stop.
-    st.lastSpeedCap = 0
-    cmdMod.command(obj, 'if earthRallyDriver then earthRallyDriver.setParams({speedCap=0.00}); earthRallyDriver.heartbeat() end')
+    -- Keep earthRallyDriver active so the car stays on the road while slowing to holdSpeed (50 km/h ahead, 0 on finish/edge).
+    local cap = tonumber(holdSpeed) or 0.0
+    st.lastSpeedCap = cap
+    cmdMod.command(obj, string.format('if earthRallyDriver then earthRallyDriver.setParams({speedCap=%.2f}); earthRallyDriver.heartbeat() end', cap))
   else
     st.planEnd, st.lastChain, st.lastRawIds, st.lastTail = nil, nil, nil, nil
     st.rlCommitted, st.rlCommittedEndS, st.rlForceStart, st.lastSpeedCap = nil, nil, false, nil
@@ -40,13 +41,14 @@ function M.respawn(cfg, trackMod, cmdMod, st, a, obj, targetS, speed, runTime, b
     quatFromDir(vec3(dx, dy, 0), vec3(0, 0, 1)), nil, nil, false, nil, true)
   if not ok then return false end
   -- Launch once the reset has settled, alongside the first steer command.
-  -- Clean behind-bubble reposition rolls in at pace; crash recovery uses the conservative RESPAWN_SPEED_SCALE.
+  -- Clean behind-bubble reposition launches at the rival's own raceline speed (no playerSpeed cap);
+  -- crash recovery uses the conservative RESPAWN_SPEED_SCALE.
   if st.customDriver then
     st.kick = nil
-    local scale = isReposition and (cfg.REPOSITION_SPEED_SCALE or 0.80) or cfg.RESPAWN_SPEED_SCALE
+    local scale = isReposition and (cfg.REPOSITION_SPEED_SCALE or 0.85) or cfg.RESPAWN_SPEED_SCALE
     st.ext.pendingLineLaunch = {
       scale = scale,
-      maxSpeed = behindPlayer and math.max(12, (tonumber(speed) or 0) + (isReposition and 0 or 5)) or nil,
+      maxSpeed = (behindPlayer and not isReposition) and math.max(12, (tonumber(speed) or 0) + 5) or nil,
     }
   else
     local launchV = st.owned and math.min(cfg.RESPAWN_MAX_SPEED, math.max(0, tonumber(speed) or 0)) or 0

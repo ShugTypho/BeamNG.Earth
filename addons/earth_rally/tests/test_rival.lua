@@ -222,8 +222,8 @@ T.check(rally.status().nextCheckpoint == 2 and rally.status().race.delta and ral
 rivalPos = mapVec(0, 0, 0)
 pos.lat = .0075
 rally.onUpdate(1, 1)
-T.check(placed and placed.y > .0075 * M_PER_DEG - 110 and placed.y < .0075 * M_PER_DEG - 70,
-  'a rival left far behind is put back on the route ~90 m behind the player')
+T.check(placed and placed.y > .0075 * M_PER_DEG - 70 and placed.y < .0075 * M_PER_DEG - 30,
+  'a rival left far behind is put back on the route ~50 m behind the player')
 
 -- Verify groundHeight nil skips respawn, and 'land' kind triggers behind-respawn even under MAX_BEHIND_M.
 local origGround = beamngEarth_api.groundHeight

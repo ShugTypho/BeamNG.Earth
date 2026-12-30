@@ -138,6 +138,20 @@ function M.paceScale(cfg, gapVal, slot, nearFinish)
   return 1.0 + t * (minScale - 1.0)
 end
 
+-- Catch-up tailwind (m/s^2): always active whenever behind > RB_BEHIND_START_M (50 m), ramping 1.5..4.0 m/s^2.
+function M.catchupBoost(cfg, gapVal, slot)
+  if not gapVal or gapVal >= 0 then return 0.0 end
+  local slotOff = ((tonumber(slot) or 1) - 1) * (cfg.PACK_STAGGER_M or 0)
+  local bStart = (cfg.RB_BEHIND_START_M or 50) + slotOff
+  local bFull = (cfg.RB_BEHIND_FULL_M or 130) + 50 + slotOff
+  local behind = -gapVal
+  if behind <= bStart then return 0.0 end
+  local t = math.min(1.0, (behind - bStart) / math.max(1.0, bFull - bStart))
+  local lo = cfg.RB_BOOST_MIN or 1.5
+  local hi = cfg.RB_BOOST_MAX or 4.0
+  return lo + t * (hi - lo)
+end
+
 -- Proximity rubberband skill modulation in [0.60, 1.00]:
 -- eases cornering/throttle skill down when ahead (>PACE_START_M) and boosts toward 1.00 when behind (<-RB_BEHIND_START_M),
 -- leaving wheel-to-wheel racing inside [-50 m, +80 m] untouched.

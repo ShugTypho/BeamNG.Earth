@@ -118,18 +118,22 @@ function M.customDriverCmd(enable)
     .. "if extensions and extensions.unload then extensions.unload('earthRallyDriver') end"
 end
 
-function M.applySpeed(cfg, st, obj, cap, paceScale)
+function M.applySpeed(cfg, st, obj, cap, paceScale, boostAccel)
   if st.customDriver then
     local ps = paceScale or 1.0
+    local ba = boostAccel or 0.0
     local psChanged = (st.lastPaceScale == nil and ps < 0.995)
       or (st.lastPaceScale ~= nil and math.abs(ps - st.lastPaceScale) >= 0.02)
+    local baChanged = (st.lastBoostAccel == nil and ba > 0.1)
+      or (st.lastBoostAccel ~= nil and math.abs(ba - st.lastBoostAccel) >= 0.2)
     local capChanged = (cap == nil) ~= (st.lastSpeedCap == nil)
       or (cap and st.lastSpeedCap and math.abs(cap - st.lastSpeedCap) >= 0.5)
-    if not (psChanged or capChanged) then return end
+    if not (psChanged or baChanged or capChanged) then return end
     st.lastPaceScale = ps < 0.995 and ps or nil
+    st.lastBoostAccel = ba > 0.1 and ba or nil
     st.lastSpeedCap = cap
-    M.command(obj, string.format('if earthRallyDriver then earthRallyDriver.setParams({paceScale=%.3f, speedCap=%.2f}) end',
-      ps, cap or cfg.UNLIMITED_SPEED))
+    M.command(obj, string.format('if earthRallyDriver then earthRallyDriver.setParams({paceScale=%.3f, boostAccel=%.2f, speedCap=%.2f}) end',
+      ps, ba, cap or cfg.UNLIMITED_SPEED))
     return
   end
   local changed = (cap == nil) ~= (st.lastSpeedCap == nil)

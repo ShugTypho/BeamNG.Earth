@@ -79,6 +79,7 @@ local st = {
   currentThrottleCap = 1.0,
   pathAge = 0.0,
   obstaclesAge = 0.0,
+  launchTimer = 0.0,
   -- Active path: { {x, y, z, k, rL, rR, s, v}, ... }
   path = nil,
   tailK = 0.0,
@@ -87,6 +88,7 @@ local st = {
     frictionMult = 1.05,
     speedCap = 200.0,
     paceScale = 1.0,
+    boostAccel = 0.0,
     avoidCars = true,
     debugDraw = 'off',
   },
@@ -336,6 +338,13 @@ function M.updateGFX(dt)
   end
 
   driveCar(steerCmd, throttle, brake, pbrake)
+  if st.launchTimer > 0.0 then st.launchTimer = math.max(0.0, st.launchTimer - dt) end
+  -- Always-active catch-up tailwind when >50 m behind player (never exceeds safe vLine or boosts while braking/traffic-limited).
+  local bAcc = st.params.boostAccel or 0.0
+  if bAcc > 0.05 and st.launchTimer <= 0.0 and (not avoidLimited) and brake == 0.0 and throttle > 0.5
+    and vFwd < vLine - 0.5 and absPsi < 0.25 and thrusters and type(thrusters.applyAccel) == 'function' then
+    pcall(thrusters.applyAccel, vec3 and vec3(dir.x * bAcc, dir.y * bAcc, (dir.z or 0) * bAcc) or { x = dir.x * bAcc, y = dir.y * bAcc, z = (dir.z or 0) * bAcc }, dt)
+  end
   if calibration.updateBrakeCalibration(st, CFG, dt, speed, brake, kHere, pitchSin) then speedplan.rebuildSpeeds(st, CFG, calibration) end
   pushTelemetry(dt, throttle, brake, steerCmd, pbrake, psiE, eY, kRef, vTarget, sAt, st.path[#st.path].s, rL, rR, avoidCap, avoidShift)
   drawDebug()
@@ -380,6 +389,7 @@ function M.setParams(p)
     needRebuild = true
   end
   if type(p.paceScale) == 'number' then st.params.paceScale = clamp(p.paceScale, 0.35, 1.0) end
+  if type(p.boostAccel) == 'number' then st.params.boostAccel = clamp(p.boostAccel, 0.0, 6.0) end
   if type(p.avoidCars) == 'boolean' then st.params.avoidCars = p.avoidCars end
   if type(p.debugDraw) == 'string' then st.params.debugDraw = p.debugDraw end
   if needRebuild and st.path then speedplan.rebuildSpeeds(st, CFG, calibration) end
@@ -400,7 +410,7 @@ function M.setObstacles(flat)
 end
 
 local function resetTransientState()
-  st.lastSteer, st.betaEma = 0.0, 0.0
+  st.lastSteer, st.betaEma, st.launchTimer = 0.0, 0.0, 0.0
   st.muSmooth, st.prevSpd, st.muPollTimer = nil, nil, 0.0
   st.curIdx, st.needFullSearch, st.wheelBaseMeasured = 1, true, false
   overtake.reset(st)
@@ -445,31 +455,24 @@ function M.heartbeat()
   st.pathAge = 0.0
 end
 
--- Apply an instantaneous forward launch at the current racing-line target speed (path[1].v),
--- scaled by `scale` (default 0.85) and optionally capped by `maxSpeed` (m/s).
+-- Smoothly accelerate to the racing-line target speed (path[1].v * scale, optionally capped by maxSpeed)
+-- using BeamNG's timed thrusters.applyVelocity(targetVel, rampDt) so physics spreads the acceleration
+-- over 0.25..1.0 s (same pattern as gameplay/traffic/vehicle.lua, avoiding 1-tick 1st-gear shock).
 function M.launchAtTargetSpeed(scale, maxSpeed)
   if not (st.path and #st.path >= 2 and obj and thrusters and type(thrusters.applyVelocity) == 'function') then
     return 0.0
   end
   local s = type(scale) == 'number' and clamp(scale, 0.0, 1.0) or 0.85
   local vTarget = (st.path[1] and st.path[1].v) or 0.0
-  if type(maxSpeed) == 'number' and maxSpeed > 0.0 then
-    vTarget = math.min(vTarget, maxSpeed)
-  end
+  if type(maxSpeed) == 'number' and maxSpeed > 0.0 then vTarget = math.min(vTarget, maxSpeed) end
   local launchV = vTarget * s
   if launchV <= 1.0 then return 0.0 end
   local d = obj.getDirectionVector and obj:getDirectionVector() or nil
   if not d then return 0.0 end
-  local v = obj.getVelocity and obj:getVelocity() or nil
-  local curFwd = (v and d.dot and v:dot(d)) or (v and (v.x * d.x + v.y * d.y + v.z * d.z)) or 0.0
-  local dv = launchV - clamp(curFwd, -5.0, launchV)
-  if dv > 0.5 then
-    local kickVec = vec3 and vec3(d.x * dv, d.y * dv, (d.z or 0) * dv)
-      or { x = d.x * dv, y = d.y * dv, z = (d.z or 0) * dv }
-    pcall(thrusters.applyVelocity, kickVec)
-    return launchV
-  end
-  return 0.0
+  local rampDt = clamp(launchV / 40.0, 0.25, 1.0)
+  st.launchTimer = rampDt + 0.05
+  pcall(thrusters.applyVelocity, vec3 and vec3(d.x * launchV, d.y * launchV, (d.z or 0) * launchV) or { x = d.x * launchV, y = d.y * launchV, z = (d.z or 0) * launchV }, rampDt)
+  return launchV
 end
 
 function M.isActive()

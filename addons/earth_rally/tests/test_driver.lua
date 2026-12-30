@@ -627,8 +627,8 @@ end
 -- 20. launchAtTargetSpeed: launches along vehicle forward direction at scaled racing-line speed
 --     (fast on straight, slow in tight corner, respects optional maxSpeed cap).
 do
-  local appliedVel = nil
-  _G.thrusters = { applyVelocity = function(v) appliedVel = v end }
+  local appliedVel, appliedDt = nil, nil
+  _G.thrusters = { applyVelocity = function(v, dt) appliedVel, appliedDt = v, dt end }
   local origGetVel = _G.obj.getVelocity
   _G.obj.getVelocity = function() return makeVec3(0, 0, 0) end
 
@@ -644,9 +644,11 @@ do
   driver.setActive(true)
   local vStraight = driver.launchAtTargetSpeed(0.85)
   check(appliedVel and math.abs(vStraight - 42.5) < 0.5 and math.abs(appliedVel.y - 42.5) < 0.5,
-    string.format('launchAtTargetSpeed kicks straight at 85%% of target speed (got %.2f)', vStraight))
+    string.format('launchAtTargetSpeed launches straight at 85%% of raceline speed (got %.2f)', vStraight))
+  check(appliedDt and appliedDt >= 0.25 and appliedDt <= 1.0,
+    string.format('launchAtTargetSpeed passes timed rampDt in [0.25, 1.0] to thrusters.applyVelocity (got %.2f)', appliedDt or 0))
 
-  appliedVel = nil
+  appliedVel, appliedDt = nil, nil
   local vCapped = driver.launchAtTargetSpeed(0.85, 20)
   check(appliedVel and math.abs(vCapped - 17.0) < 0.5 and math.abs(appliedVel.y - 17.0) < 0.5,
     string.format('launchAtTargetSpeed respects optional maxSpeed cap (got %.2f)', vCapped))
@@ -656,10 +658,10 @@ do
     tightCorner[#tightCorner + 1] = 0; tightCorner[#tightCorner + 1] = s; tightCorner[#tightCorner + 1] = 0
     tightCorner[#tightCorner + 1] = 0.04; tightCorner[#tightCorner + 1] = 3.5; tightCorner[#tightCorner + 1] = 3.5
   end
-  appliedVel = nil
+  appliedVel, appliedDt = nil, nil
   driver.setPath(tightCorner)
   local vCorner = driver.launchAtTargetSpeed(0.85)
-  check(appliedVel and vCorner > 10.0 and vCorner < 16.0,
+  check(appliedVel and vCorner > 10.0 and vCorner < 16.0 and appliedDt >= 0.25,
     string.format('launchAtTargetSpeed slows launch for tight R=25m corner (got %.2f)', vCorner))
 
   _G.thrusters = nil

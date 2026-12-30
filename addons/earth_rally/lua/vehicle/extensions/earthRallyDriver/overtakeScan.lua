@@ -54,7 +54,7 @@ function M.egoDimensions(ot)
 end
 
 function M.latVelMax(vFwd)
-  return clamp(2.2 + (vFwd or 0.0) * 0.035, 2.5, 4.0)
+  return clamp(2.2 + (vFwd or 0.0) * 0.045, 2.5, 4.6)
 end
 
 function M.latAccelBudget(st, vFwd, kHere)
@@ -479,10 +479,10 @@ function M.computeSafetyCap(st, ot, vehicles, count, carLat, vFwd, dGoal, blocke
             local latNeeded = math.max(0.0, (bodyLat + minGap) - math.abs(u.rightRel))
             local tLat = (latNeeded / vLatGoal) + tRamp
             local tLong = math.max(0.0, u.alongRear - fGap) / math.max(1.0, vFwd - u.spdS)
-            if u.alongRear > fGap + myLen * 0.5 and tLat < tLong * 0.72 then
+            if u.alongRear > fGap + myLen * 0.5 and tLat < tLong * 0.82 then
               safeV = nil
-            elseif u.alongRear > fGap + myLen * 0.5 and tLat < tLong * 1.05 then
-              local f = clamp((tLong * 1.05 - tLat) / math.max(0.1, tLong * 0.33), 0.0, 1.0)
+            elseif u.alongRear > fGap + myLen * 0.5 and tLat < tLong * 1.12 then
+              local f = clamp((tLong * 1.12 - tLat) / math.max(0.1, tLong * 0.30), 0.0, 1.0)
               safeV = safeV + f * math.max(0.0, vFwd - safeV)
             elseif u.spdS < 2.0 and vFwd < 6.0 and u.alongRear > myLen * 0.35 then
               safeV = math.max(safeV, 2.5)
